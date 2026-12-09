@@ -1,0 +1,8 @@
+05-qsa-split — QSA attention split-K su posizioni + riduzione wave64.
+Il loop sequenziale su n_sel (fino a 2048) con 8 __syncthreads per posizione
+costava ~1.9us/layer/pos: a pos 650 ~12 ms/token, a pos 1150 ~22 ms.
+Ora: grid(16, S) con S=ceil(n_sel/128) split di posizioni per workgroup,
+riduzione QK via wave64_sum_dpp (1 sync/pos invece di 8), acc per-thread in
+registro, poi kernel di merge (max globale + rescale) grid(16).
+Workspace: d_part_m/d_part_l/d_part_acc [16*32]. Attenzione: l'ordine di
+accumulazione del softmax cambia -> differenze ULP possibili nei token.

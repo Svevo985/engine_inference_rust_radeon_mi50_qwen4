@@ -1,0 +1,6 @@
+P01 router-multwave — Checklist A1 (MASTER_PLAN)
+File: moe_hc.hip (moe_router_top8), engine.rs (launch config x2)
+Prima: grid(1,1,1) block(256), 256 thread scalari su 1 sola CU (15.545 ms su 40 layer).
+Dopo: grid(1,1,1) block(1024) = 16 Wave64, cur_f32[2048] in LDS (8 KB), pesi letti
+in float4 coalescenti (1 KB/iter wave), gate shared-expert parallelo su 4 wave.
+Atteso: router 15.5 ms -> ~0.3 ms  =>  -15.2 ms/token (~30.8 -> ~46 tok/s da solo).

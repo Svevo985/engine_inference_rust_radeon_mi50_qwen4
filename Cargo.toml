@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mi50-hal",
+    "crates/qwen4-format",
+    "crates/qwen4-core",
+    "crates/qwen4-server",
+]

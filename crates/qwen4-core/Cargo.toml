@@ -1,0 +1,30 @@
+[package]
+name = "qwen4-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+half = "2.4"
+memmap2 = "0.9"
+mi50-hal = { path = "../mi50-hal" }
+qwen4-format = { path = "../qwen4-format" }
+
+[[bin]]
+name = "test-step2"
+path = "src/bin/test_step2.rs"
+
+[[bin]]
+name = "test-step3"
+path = "src/bin/test_step3.rs"
+
+[[bin]]
+name = "qwen4-cli"
+path = "src/bin/qwen4_cli.rs"
+
+[[bin]]
+name = "qwen4-bench"
+path = "src/bin/qwen4_bench.rs"
+
+[[bin]]
+name = "verify-golden"
+path = "src/bin/verify_golden.rs"

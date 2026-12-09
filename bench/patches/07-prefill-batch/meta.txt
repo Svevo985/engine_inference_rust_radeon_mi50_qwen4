@@ -1,0 +1,16 @@
+07-prefill-batch — prefill batchato (target >=1000 tok/s su prompt da 150 token).
+Oggi il prefill esegue forward_token per ogni token (~30 tok/s): tutti i GEMV
+sono B=1. Qui una seconda path `forward_prefill_batch(tokens, pos0)` processa
+B token alla volta con kernel GEMM shape:
+  - q4/q8_soa_gemm_batch: weight-stationary, WG = [4 righe x 16 token], K a
+    chunk da 64, sdot4 su Q4/Q8 SoA; grid(ceil(rows/4), ceil(B/16)).
+  - hc_rms_norm_q8_batch / hc_scale_silu_batch / hc_gate_mix_quant_batch /
+    hc_combine_batch: elementwise su [B, 8192].
+  - moe_router_top8_batch: B righe di logits (grid(ceil(B/4)), 1 wave/riga).
+  - moe_gate_up_swiglu_batch / moe_down_sdot4_hc_batch: MoE con token grouping
+    per expert (sort su host, indirection su device).
+  - gdn_conv_l2_norm_batch + gdn_state_step_batch: conv/L2-norm batchati;
+    il state step resta sequenziale per token (30 layer x B x ~50us, e' il
+    floor del prefill finche' non si fa il chunked delta-rule).
+  - qsa_qkv_rope_store_batch + qsa causal batched attention (grid(16, B)).
+Il decode single-token resta invariato (stessi kernel di prima).

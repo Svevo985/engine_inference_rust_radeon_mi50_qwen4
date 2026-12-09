@@ -1,0 +1,2 @@
+P00 baseline — nessun file toccato (stato attuale del tree: post-R2, 30.78 tok/s).
+Run di riferimento per confrontare ogni patch successiva.

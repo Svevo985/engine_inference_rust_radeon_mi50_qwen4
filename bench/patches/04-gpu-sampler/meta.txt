@@ -1,0 +1,7 @@
+P04 gpu-sampler — Checklist C1 (parte 1)
+File: moe_hc.hip (nuovo kernel gpu_argmax_logits), engine.rs (PinnedBuffer + forward_token)
+Prima: copy_to_host di 248320 float (993 KB) + loop CPU per token (PCIe D2H+sync
+0.366-0.421 ms/token).
+Dopo: argmax su GPU (16 Wave64 + riduzione DPP + tie-break indice minimo) che
+scrive UN i32 (4 byte) in PinnedBuffer host. forward_token legge 4 byte pinned.
+Atteso: -0.4 ms/token e eliminazione del jitter da D2H. Cumulativo su P01+P02.

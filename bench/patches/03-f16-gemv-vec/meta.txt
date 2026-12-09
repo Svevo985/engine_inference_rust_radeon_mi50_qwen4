@@ -1,0 +1,6 @@
+P03 f16-gemv-vec — Checklist A2 (parte 2)
+File: seq_hybrid.hip (f16_gemv)
+Prima: carichi scalari half (1 per transazione) su K=8192 e K=256.
+Dopo: uint4 (8 half) + 2x float4 (8 float) per iterazione lane: 4x meno
+transazioni LSU. K multiplo di 512 => nessun code nel loop.
+Atteso: f16_gemv (hc down_inject 260x8192 + up 8192x256, x81 call/token) ~2x piu' veloce.

@@ -1,0 +1,12 @@
+[package]
+name = "mi50-hal"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+half = "2.4"
+thiserror = "2.0"
+
+[[bin]]
+name = "bench-hal"
+path = "src/bin/bench_hal.rs"

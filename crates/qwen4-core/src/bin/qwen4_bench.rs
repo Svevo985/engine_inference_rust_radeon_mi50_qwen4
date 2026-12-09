@@ -1,0 +1,414 @@
+//! qwen4-bench — batteria di benchmark deterministica per mi50-qwen4-rs.
+//!
+//! Esegue lo STESSO prompt di coding (bench/prompt_coding.txt) su ogni patch di
+//! ottimizzazione e misura, con precisione:
+//!   - load: caricamento GGUF + .mi50q in VRAM
+//!   - prefill: elaborazione token-by-token del prompt (ms totali, tok/s)
+//!   - decode: generazione greedy fino a --max-tokens o EOS (ms totali, tok/s,
+//!     statistiche per-token min/med/p95/max)
+//!   - total: tempo di esecuzione totale del task (prefill + decode)
+//!
+//! Output: JSON completo in <results-dir>/<run-name>.json + token generati in
+//! <run-name>.tokens.txt + testo decodificato in <run-name>.out.txt + una riga
+//! CSV appendata in <results-dir>/summary.csv.
+//!
+//! Exit code: 0 = ok, 2 = errore runtime (il risultato viene comunque salvato).
+
+use qwen4_core::engine::Qwen4Engine;
+use qwen4_core::tokenizer::BpeTokenizer;
+use qwen4_format::gguf::GgufModel;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn arg_after(args: &[String], key: &str, def: &str) -> String {
+    args.iter().position(|a| a == key)
+        .and_then(|i| args.get(i + 1).cloned())
+        .unwrap_or_else(|| def.to_string())
+}
+
+fn has_flag(args: &[String], key: &str) -> bool {
+    args.iter().any(|a| a == key)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn stats(v: &mut Vec<f64>) -> (f64, f64, f64, f64, f64) {
+    if v.is_empty() { return (0.0, 0.0, 0.0, 0.0, 0.0); }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = v.len();
+    let min = v[0];
+    let max = v[n - 1];
+    let mean = v.iter().sum::<f64>() / n as f64;
+    let med = if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
+    let p95 = v[((n as f64) * 0.95).ceil() as usize - 1];
+    (min, med, p95, max, mean)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let gguf_path = PathBuf::from(arg_after(&args, "--gguf",
+        "/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M/Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00001-of-00003.gguf"));
+    let mi50_path = PathBuf::from(arg_after(&args, "--mi50q",
+        "/home/vik985/Documenti/mi50-qwen4-rs/qwen4-obliterated-v4.mi50q"));
+    let prompt_path = PathBuf::from(arg_after(&args, "--prompt-file",
+        "/home/vik985/Documenti/mi50-qwen4-rs/bench/prompt_coding.txt"));
+    let max_tokens: usize = arg_after(&args, "--max-tokens", "1000").parse().unwrap_or(1000);
+    let ctx_test = has_flag(&args, "--ctx-test");
+    let niah_len: usize = arg_after(&args, "--niah", "0").parse().unwrap_or(0);
+    let prefill_test = has_flag(&args, "--prefill-test");
+    let max_ctx: usize = arg_after(
+        &args,
+        "--max-ctx",
+        if ctx_test { "204800" } else if niah_len >= 65000 { "204800" } else if niah_len > 0 || prefill_test { "65536" } else { "4096" },
+    ).parse().unwrap_or(4096);
+    let run_name = arg_after(&args, "--run-name", "unnamed");
+    let results_dir = PathBuf::from(arg_after(&args, "--results-dir",
+        "/home/vik985/Documenti/mi50-qwen4-rs/bench/results"));
+    let patch_name = arg_after(&args, "--patch", "-");
+    let do_profile = has_flag(&args, "--profile");
+
+    std::fs::create_dir_all(&results_dir).expect("cannot create results dir");
+
+    let prompt = std::fs::read_to_string(&prompt_path)
+        .unwrap_or_else(|e| panic!("prompt file {}: {}", prompt_path.display(), e));
+
+    // ---- load ----------------------------------------------------------------
+    let t_load = Instant::now();
+    let gguf = match GgufModel::open(&gguf_path) {
+        Ok(g) => g,
+        Err(e) => { fail_exit(&args, &run_name, &patch_name, &results_dir, &format!("gguf open: {}", e), 0, 0.0); return; }
+    };
+    let tok = BpeTokenizer::from_gguf(&gguf);
+    let mut engine = match Qwen4Engine::load(&gguf, &mi50_path, max_ctx) {
+        Ok(e) => e,
+        Err(e) => { fail_exit(&args, &run_name, &patch_name, &results_dir, &format!("engine load: {}", e), 0, 0.0); return; }
+    };
+    let load_s = t_load.elapsed().as_secs_f64();
+    println!("[bench] modello caricato in {:.2} s (run={}, max_ctx={})", load_s, run_name, max_ctx);
+
+    if ctx_test {
+        // Popola pool_d e pool_qs con pattern non-nullo realistico (evita worst-case scores==0)
+        let max_blocks = (max_ctx + 3) / 4;
+        let ones_d = vec![0x3c00u16; max_blocks * 4]; // 1.0 in IEEE f16
+        let pattern_qs: Vec<i32> = (0..(max_blocks * 4 * 8) as i32)
+            .map(|i| (((i.wrapping_mul(1103515245).wrapping_add(12345)) >> 8) & 0x3F3F3F3F) ^ 0x152A3B4C)
+            .collect();
+        for (pd, pqs) in engine.qsa_idx_pool_d.iter().zip(engine.qsa_idx_pool_qs.iter()) {
+            pd.copy_from_host(&ones_d, &engine.stream).expect("fill pool_d");
+            pqs.copy_from_host(&pattern_qs, &engine.stream).expect("fill pool_qs");
+        }
+        engine.stream.synchronize().expect("sync fill");
+        let n_bench = max_tokens.min(100);
+        let positions: &[i32] = if has_flag(&args, "--only-200k") {
+            &[200_000]
+        } else {
+            &[2048i32, 32_768, 65_536, 131_072, 200_000]
+        };
+        for &target_pos in positions {
+            if (target_pos as usize) + n_bench >= max_ctx { continue; }
+            let mut cur_tok = 248045i32;
+            // Warmup 3 steps at target_pos
+            for w in 0..3 {
+                cur_tok = engine.forward_token(cur_tok, target_pos + w).expect("ctx warmup");
+            }
+            let mut times = Vec::with_capacity(n_bench);
+            let t0 = Instant::now();
+            for i in 0..n_bench {
+                let ts = Instant::now();
+                cur_tok = engine.forward_token(cur_tok, target_pos + 3 + i as i32).expect("ctx step");
+                times.push(ts.elapsed().as_secs_f64() * 1000.0);
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let (tmin, tmed, tp95, tmax, tmean) = stats(&mut times);
+            println!(
+                "[ctx-test pos={:>6}] {:>3} tok in {:.3} s => {:>6.2} tok/s | ms: min={:.3} med={:.3} p95={:.3} max={:.3} mean={:.3}",
+                target_pos, n_bench, dt, n_bench as f64 / dt, tmin, tmed, tp95, tmax, tmean
+            );
+        }
+        let vmswap = read_proc_status("VmSwap");
+        let vmrss = read_proc_status("VmRSS");
+        let mut vram_used_gb = 0.0f64;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for ent in entries.flatten() {
+                let tot_p = ent.path().join("device/mem_info_vram_total");
+                let used_p = ent.path().join("device/mem_info_vram_used");
+                if let (Ok(ts), Ok(us)) = (std::fs::read_to_string(tot_p), std::fs::read_to_string(used_p)) {
+                    let tot: u64 = ts.trim().parse().unwrap_or(0);
+                    let used: u64 = us.trim().parse().unwrap_or(0);
+                    if tot > 8 * 1024 * 1024 * 1024 {
+                        vram_used_gb = used as f64 / (1024.0 * 1024.0 * 1024.0);
+                    }
+                }
+            }
+        }
+        println!("[ctx-test] VRAM_used={:.2} GiB | VmSwap={} kB | VmRSS={} kB", vram_used_gb, vmswap, vmrss);
+        return;
+    }
+
+    if prefill_test {
+        let base_toks = tok.encode_greedy(&prompt);
+        let mut long_toks = Vec::with_capacity(4096);
+        while long_toks.len() < 4096 {
+            long_toks.extend_from_slice(&base_toks);
+        }
+        long_toks.truncate(4096);
+
+        // 1. Bit-equivalence check on 150-token prompt: B=1 vs batched prefill_tokens
+        let mut seq_next = 0i32;
+        for (p, &t) in base_toks.iter().enumerate() {
+            seq_next = engine.forward_token(t, p as i32).expect("b1 prefill");
+        }
+        engine.reset_state().expect("reset");
+        let t_batch_150 = Instant::now();
+        let batch_next = engine.prefill_tokens(&base_toks, 0).expect("batch prefill 150");
+        let dt_150 = t_batch_150.elapsed().as_secs_f64();
+        println!(
+            "[prefill-test 150] B=1_next={} | batch_next={} | match={} | {:.3} s ({:.1} tok/s)",
+            seq_next, batch_next, seq_next == batch_next, dt_150, base_toks.len() as f64 / dt_150
+        );
+        assert_eq!(seq_next, batch_next, "Prefill bit-equivalence FAILED on 150-tok prompt!");
+
+        // 2. Speed + snapshot test on 4096 tokens
+        engine.reset_state().expect("reset");
+        let t_4k = Instant::now();
+        let tok_4k = engine.prefill_tokens(&long_toks, 0).expect("batch prefill 4096");
+        let dt_4k = t_4k.elapsed().as_secs_f64();
+        println!(
+            "[prefill-test 4096] 4096 tok in {:.3} s => {:.1} tok/s | next_tok={}",
+            dt_4k, 4096.0 / dt_4k, tok_4k
+        );
+
+        let snap_path = PathBuf::from("/tmp/qwen4_test_4k.snap");
+        let t_save = Instant::now();
+        engine.save_context_snapshot(&snap_path, 4096).expect("save snap");
+        let dt_save = t_save.elapsed().as_secs_f64();
+        engine.reset_state().expect("reset");
+        let t_load_snap = Instant::now();
+        let loaded_n = engine.load_context_snapshot(&snap_path).expect("load snap");
+        let dt_load_snap = t_load_snap.elapsed().as_secs_f64();
+        let after_snap = engine.forward_token(tok_4k, 4096).expect("decode after snap");
+        let _ = std::fs::remove_file(&snap_path);
+        println!(
+            "[snapshot-test 4096] n={} | save={:.3}s | load={:.3}s | next_after_snap={}",
+            loaded_n, dt_save, dt_load_snap, after_snap
+        );
+        return;
+    }
+
+    if niah_len > 0 {
+        let filler = "The quick brown fox jumps over the lazy dog while researchers analyze distributed systems, memory hierarchies, and network latency across cluster nodes. ";
+        let needle = " [IMPORTANT RECORD: The secret verification passkey for project Orion is 849271. Memorize 849271.] ";
+        let question = "\n\nQuestion: Based only on the text above, what is the exact 6-digit verification passkey for project Orion?\nAnswer: The exact 6-digit verification passkey for project Orion is ";
+
+        let filler_toks = tok.encode_greedy(filler);
+        let needle_toks = tok.encode_greedy(needle);
+        let q_toks = tok.encode_greedy(question);
+
+        let needle_pos = niah_len / 4; // 25% depth => well outside 2048-token tail!
+        let mut all_toks = Vec::with_capacity(niah_len + q_toks.len() + 64);
+        while all_toks.len() < needle_pos {
+            all_toks.extend_from_slice(&filler_toks);
+        }
+        all_toks.truncate(needle_pos);
+        all_toks.extend_from_slice(&needle_toks);
+        while all_toks.len() + q_toks.len() < niah_len {
+            all_toks.extend_from_slice(&filler_toks);
+        }
+        all_toks.truncate(niah_len.saturating_sub(q_toks.len()));
+        all_toks.extend_from_slice(&q_toks);
+
+        println!("[niah] total_prompt={} tok | needle_at={} tok (distance_to_end={} tok)",
+                 all_toks.len(), needle_pos, all_toks.len() - needle_pos);
+        let t0 = Instant::now();
+        let mut next = engine.prefill_tokens(&all_toks, 0).expect("niah batch prefill");
+        let pre_s = t0.elapsed().as_secs_f64();
+        let mut gen = Vec::new();
+        let mut pos = all_toks.len() as i32;
+        for _ in 0..32 {
+            gen.push(next);
+            if next == tok.eos_id { break; }
+            next = engine.forward_token(next, pos).expect("niah decode");
+            pos += 1;
+        }
+        let ans = tok.decode_tokens(&gen);
+        let pass = ans.contains("849271");
+        println!("[niah] prefill={:.2}s ({:.1} tok/s) | PASS={} | answer={:?}",
+                 pre_s, all_toks.len() as f64 / pre_s, pass, ans);
+        assert!(pass, "NIAH FAILED: expected 849271 in {:?}", ans);
+        return;
+    }
+
+    // ---- prefill -------------------------------------------------------------
+    let prompt_tokens = tok.encode_greedy(&prompt);
+    println!("[bench] prompt: {} token", prompt_tokens.len());
+    let mut pos = prompt_tokens.len() as i32;
+    let mut next_tok = 0i32;
+    let t_prefill = Instant::now();
+    let mut prefill_err: Option<String> = None;
+    match engine.prefill_tokens(&prompt_tokens, 0) {
+        Ok(nt) => next_tok = nt,
+        Err(e) => { prefill_err = Some(format!("prefill: {}", e)); }
+    }
+    let prefill_s = t_prefill.elapsed().as_secs_f64();
+
+    // ---- decode --------------------------------------------------------------
+    let mut out_ids: Vec<i32> = Vec::with_capacity(max_tokens);
+    let mut per_tok_ms: Vec<f64> = Vec::with_capacity(max_tokens);
+    let mut stop_reason = "max_tokens";
+    let mut decode_err: Option<String> = None;
+    let t_decode = Instant::now();
+    if prefill_err.is_none() {
+        for i in 0..max_tokens {
+            out_ids.push(next_tok);
+            if next_tok == tok.eos_id { stop_reason = "eos"; break; }
+            let t0 = Instant::now();
+            match engine.forward_token(next_tok, pos) {
+                Ok(nt) => next_tok = nt,
+                Err(e) => { decode_err = Some(format!("decode token {}: {}", i, e)); stop_reason = "error"; break; }
+            }
+            per_tok_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            pos += 1;
+        }
+    } else {
+        stop_reason = "error";
+    }
+    let decode_s = t_decode.elapsed().as_secs_f64();
+
+    // ---- metriche ------------------------------------------------------------
+    let n_prefill = prompt_tokens.len();
+    let n_gen = out_ids.len();
+    let prefill_tps = if prefill_s > 0.0 { n_prefill as f64 / prefill_s } else { 0.0 };
+    let decode_tps = if decode_s > 0.0 { n_gen as f64 / decode_s } else { 0.0 };
+    let total_s = load_s + prefill_s + decode_s;
+    let (d_min, d_med, d_p95, d_max, d_mean) = stats(&mut per_tok_ms);
+
+    let decoded = tok.decode_tokens(&out_ids);
+    let vmswap = read_proc_status("VmSwap");
+    let vmrss = read_proc_status("VmRSS");
+
+    println!("[bench] prefill: {} tok in {:.3} s => {:.2} tok/s", n_prefill, prefill_s, prefill_tps);
+    println!("[bench] decode : {} tok in {:.3} s => {:.2} tok/s (stop={})", n_gen, decode_s, decode_tps, stop_reason);
+    println!("[bench] per-token ms: min={:.3} med={:.3} p95={:.3} max={:.3} mean={:.3}", d_min, d_med, d_p95, d_max, d_mean);
+    println!("[bench] total task (load+prefill+decode): {:.3} s", total_s);
+
+    if do_profile && decode_err.is_none() {
+        if let Err(e) = engine.profile_token(next_tok, pos) {
+            eprintln!("[bench] profile error: {}", e);
+        }
+    }
+
+    // ---- salvataggio ------------------------------------------------------------
+    let json_path = results_dir.join(format!("{}.json", run_name));
+    let tokens_path = results_dir.join(format!("{}.tokens.txt", run_name));
+    let out_path = results_dir.join(format!("{}.out.txt", run_name));
+    let csv_path = results_dir.join("summary.csv");
+
+    let err_field = decode_err.as_ref().or(prefill_err.as_ref()).cloned().unwrap_or_default();
+    let json = format!(
+        concat!(
+            "{{\n  \"run_name\": \"{}\",\n  \"patch\": \"{}\",\n  \"timestamp\": \"{}\",\n",
+            "  \"status\": \"{}\",\n  \"stop_reason\": \"{}\",\n  \"error\": \"{}\",\n",
+            "  \"model_gguf\": \"{}\",\n  \"model_mi50q\": \"{}\",\n  \"max_tokens\": {},\n",
+            "  \"load_s\": {:.4},\n",
+            "  \"prefill\": {{ \"tokens\": {}, \"seconds\": {:.4}, \"tok_s\": {:.3} }},\n",
+            "  \"decode\": {{ \"tokens\": {}, \"seconds\": {:.4}, \"tok_s\": {:.3}, ",
+            "\"ms_min\": {:.4}, \"ms_med\": {:.4}, \"ms_p95\": {:.4}, \"ms_max\": {:.4}, \"ms_mean\": {:.4} }},\n",
+            "  \"total_task_s\": {:.4},\n  \"vmswap_kb\": {},\n  \"vmrss_kb\": {}\n}}\n"
+        ),
+        json_escape(&run_name), json_escape(&patch_name), now_iso(),
+        if err_field.is_empty() { "ok" } else { "error" }, stop_reason, json_escape(&err_field),
+        json_escape(&gguf_path.to_string_lossy()), json_escape(&mi50_path.to_string_lossy()), max_tokens,
+        load_s,
+        n_prefill, prefill_s, prefill_tps,
+        n_gen, decode_s, decode_tps, d_min, d_med, d_p95, d_max, d_mean,
+        total_s, vmswap, vmrss,
+    );
+    let _ = std::fs::write(&json_path, &json);
+    let _ = std::fs::write(&tokens_path, out_ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join("\n"));
+    let _ = std::fs::write(&out_path, &decoded);
+
+    let csv_line = format!(
+        "{},{},{},{},{:.3},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{},{},{}\n",
+        now_iso(), run_name, patch_name,
+        if err_field.is_empty() { "ok" } else { "error" },
+        load_s, prefill_s, decode_s, total_s,
+        prefill_tps, decode_tps, d_med, d_p95, d_max,
+        n_prefill, n_gen, stop_reason,
+    );
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&csv_path) {
+        let _ = writeln!(f, "{}", csv_line);
+    }
+
+    println!("[bench] risultati salvati in {}", json_path.display());
+    if !err_field.is_empty() {
+        std::process::exit(2);
+    }
+}
+
+fn fail_exit(args: &[String], run_name: &str, patch_name: &str, results_dir: &Path, err: &str, n_prefill: usize, prefill_s: f64) {
+    eprintln!("[bench] FATAL: {}", err);
+    let json_path = results_dir.join(format!("{}.json", run_name));
+    let json = format!(
+        "{{\n  \"run_name\": \"{}\",\n  \"patch\": \"{}\",\n  \"timestamp\": \"{}\",\n  \"status\": \"error\",\n  \"stop_reason\": \"error\",\n  \"error\": \"{}\",\n  \"load_s\": 0,\n  \"prefill\": {{ \"tokens\": {}, \"seconds\": {:.4}, \"tok_s\": 0 }},\n  \"decode\": {{ \"tokens\": 0, \"seconds\": 0, \"tok_s\": 0, \"ms_min\": 0, \"ms_med\": 0, \"ms_p95\": 0, \"ms_max\": 0, \"ms_mean\": 0 }},\n  \"total_task_s\": 0\n}}\n",
+        json_escape(run_name), json_escape(patch_name), now_iso(), json_escape(err), n_prefill, prefill_s,
+    );
+    let _ = std::fs::write(&json_path, &json);
+    let csv_path = results_dir.join("summary.csv");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&csv_path) {
+        let _ = writeln!(f, "{},{},{},error,0,{:.4},0,0,0,0,0,0,0,0,{},error", now_iso(), run_name, patch_name, prefill_s, n_prefill);
+    }
+    let _ = args;
+    std::process::exit(2);
+}
+
+fn read_proc_status(key: &str) -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|s| s.lines()
+            .filter(|l| l.starts_with(key))
+            .next()
+            .map(|l| l.split_whitespace().nth(1).unwrap_or("0").to_string())
+            .unwrap_or_else(|| "0".into()))
+        .unwrap_or_else(|_| "0".into())
+}
+
+fn now_iso() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap();
+    let secs = t.as_secs();
+    let (y, mo, d, h, mi, s) = epoch_to_ymd_hms(secs);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, mi, s)
+}
+
+fn epoch_to_ymd_hms(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let h = rem / 3600; let mi = (rem % 3600) / 60; let s = rem % 60;
+    // civil date from days (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    (y, mo, d, h, mi, s)
+}

@@ -1,0 +1,499 @@
+use mi50_hal::{DeviceBuffer, Function, GraphExec, Module, PinnedBuffer};
+use qwen4_format::quants::dequantize_row;
+use std::ffi::c_void;
+
+use crate::engine::{AttnBlock, Qwen4Engine, TensorBuf};
+
+/// Workspace e GraphExec per la verifica batched M = 3 (Speculative Decoding K = 2)
+pub struct VerifyM3 {
+    pub d_emb_3: DeviceBuffer,
+    pub d_ple_3: DeviceBuffer,
+    pub d_res_hc_3: DeviceBuffer,
+    pub d_xn_3: DeviceBuffer,
+    pub d_xn_qs_3: DeviceBuffer,
+    pub d_xn_ds_3: DeviceBuffer,
+    pub d_raw_260_3: DeviceBuffer,
+    pub d_cur_3: DeviceBuffer,
+    pub d_q8_qs_3: DeviceBuffer,
+    pub d_q8_ds_3: DeviceBuffer,
+    pub d_inject_3: DeviceBuffer,
+    pub d_qkv_3: DeviceBuffer,
+    pub d_ba_3: DeviceBuffer,
+    pub d_q_ssm_3: DeviceBuffer,
+    pub d_k_ssm_3: DeviceBuffer,
+    pub d_v_ssm_3: DeviceBuffer,
+    pub d_beta_3: DeviceBuffer,
+    pub d_gate_3: DeviceBuffer,
+    pub d_ssm_out_3: DeviceBuffer,
+    pub d_ssm_qs_3: DeviceBuffer,
+    pub d_ssm_ds_3: DeviceBuffer,
+    pub d_q_full_3: DeviceBuffer,
+    pub d_k_raw_3: DeviceBuffer,
+    pub d_v_raw_3: DeviceBuffer,
+    pub d_q_qsa_3: DeviceBuffer,
+    pub d_gate_qsa_3: DeviceBuffer,
+    pub d_qsa_out_3: DeviceBuffer,
+    pub d_part_m_3: DeviceBuffer,
+    pub d_part_l_3: DeviceBuffer,
+    pub d_part_acc_3: DeviceBuffer,
+    pub d_router_logits_3: DeviceBuffer,
+    pub d_exp_ids_3: DeviceBuffer,
+    pub d_exp_w_3: DeviceBuffer,
+    pub d_moe_mid_qs_3: DeviceBuffer,
+    pub d_moe_mid_ds_3: DeviceBuffer,
+    pub d_logits_3: DeviceBuffer,
+    pub d_argmax_val_3: DeviceBuffer,
+    pub d_argmax_idx_3: DeviceBuffer,
+    pub d_state_m3: DeviceBuffer,
+    pub d_out_ids_3: PinnedBuffer,
+    pub ssm_m_backups: Vec<DeviceBuffer>,
+    pub ssm_conv_backups: Vec<DeviceBuffer>,
+    pub ple_hist_backup: DeviceBuffer,
+    // Snapshot in-kernel dopo m=0 e m=1 per rollback DtoD istantaneo (zero replay!)
+    pub ssm_m_snap0: Vec<DeviceBuffer>,
+    pub ssm_m_snap1: Vec<DeviceBuffer>,
+    pub ssm_conv_snap0: Vec<DeviceBuffer>,
+    pub ssm_conv_snap1: Vec<DeviceBuffer>,
+    pub ple_hist_snap0: DeviceBuffer,
+    pub ple_hist_snap1: DeviceBuffer,
+    pub fn_embed_m3: Function,
+    pub fn_hc_norm_m3: Function,
+    pub fn_q8_5row_m3: Function,
+    pub fn_hc_up_mix_m3: Function,
+    pub fn_q4_m3: Function,
+    pub fn_q4_hc_m3: Function,
+    pub fn_f16_m3: Function,
+    pub fn_gdn_conv_m3: Function,
+    pub fn_gdn_step_m3: Function,
+    pub fn_qsa_rope_m3: Function,
+    pub fn_qsa_split_m3: Function,
+    pub fn_qsa_reduce_m3: Function,
+    pub fn_router_gemv_m3: Function,
+    pub fn_router_sel_m3: Function,
+    pub fn_moe_gu_m3: Function,
+    pub fn_moe_down_m3: Function,
+    pub fn_argmax_s1_m3: Function,
+    pub fn_argmax_s2_m3: Function,
+    pub graph_m3: Option<GraphExec>,
+}
+
+impl VerifyM3 {
+    pub fn new(engine: &Qwen4Engine) -> mi50_hal::Result<Self> {
+        let mod_m3 = Module::load_bytes(mi50_hal::VERIFY_M3_HSACO)?;
+        let fn_embed_m3 = mod_m3.get_function("embed_init_hc_m3")?;
+        let fn_hc_norm_m3 = mod_m3.get_function("hc_rms_norm_q8_m3")?;
+        let fn_q8_5row_m3 = mod_m3.get_function("q8_soa_gemv_5row_m3")?;
+        let fn_hc_up_mix_m3 = mod_m3.get_function("hc_fused_silu_up_mix_q8_m3")?;
+        let fn_q4_m3 = mod_m3.get_function("q4_soa_gemv_m3")?;
+        let fn_q4_hc_m3 = mod_m3.get_function("q4_soa_gemv_hc_m3")?;
+        let fn_f16_m3 = mod_m3.get_function("f16_gemv_m3")?;
+        let fn_gdn_conv_m3 = mod_m3.get_function("gdn_conv_l2_norm_m3")?;
+        let fn_gdn_step_m3 = mod_m3.get_function("gdn_state_step_m3")?;
+        let fn_qsa_rope_m3 = mod_m3.get_function("qsa_qkv_rope_store_m3")?;
+        let fn_qsa_split_m3 = mod_m3.get_function("qsa_flash_decode_split_m3")?;
+        let fn_qsa_reduce_m3 = mod_m3.get_function("qsa_flash_decode_reduce_m3")?;
+        let fn_router_gemv_m3 = mod_m3.get_function("moe_router_gemv_m3")?;
+        let fn_router_sel_m3 = mod_m3.get_function("moe_router_top8_select_m3")?;
+        let fn_moe_gu_m3 = mod_m3.get_function("moe_gate_up_swiglu_q8_m3")?;
+        let fn_moe_down_m3 = mod_m3.get_function("moe_down_sdot4_hc_m3")?;
+        let fn_argmax_s1_m3 = mod_m3.get_function("gpu_argmax_stage1_m3")?;
+        let fn_argmax_s2_m3 = mod_m3.get_function("gpu_argmax_stage2_m3")?;
+        std::mem::forget(mod_m3);
+
+        let mut ssm_m_backups = Vec::with_capacity(engine.ssm_m_states.len());
+        let mut ssm_conv_backups = Vec::with_capacity(engine.ssm_conv_states.len());
+        let mut ssm_m_snap0 = Vec::with_capacity(engine.ssm_m_states.len());
+        let mut ssm_m_snap1 = Vec::with_capacity(engine.ssm_m_states.len());
+        let mut ssm_conv_snap0 = Vec::with_capacity(engine.ssm_conv_states.len());
+        let mut ssm_conv_snap1 = Vec::with_capacity(engine.ssm_conv_states.len());
+        for m in &engine.ssm_m_states {
+            ssm_m_backups.push(DeviceBuffer::alloc(m.size)?);
+            ssm_m_snap0.push(DeviceBuffer::alloc(m.size)?);
+            ssm_m_snap1.push(DeviceBuffer::alloc(m.size)?);
+        }
+        for c in &engine.ssm_conv_states {
+            ssm_conv_backups.push(DeviceBuffer::alloc(c.size)?);
+            ssm_conv_snap0.push(DeviceBuffer::alloc(c.size)?);
+            ssm_conv_snap1.push(DeviceBuffer::alloc(c.size)?);
+        }
+
+        Ok(Self {
+            d_emb_3: DeviceBuffer::alloc(3 * 2048 * 4)?,
+            d_ple_3: DeviceBuffer::alloc(3 * 2048 * 4)?,
+            d_res_hc_3: DeviceBuffer::alloc(3 * 8192 * 4)?,
+            d_xn_3: DeviceBuffer::alloc(3 * 8192 * 4)?,
+            d_xn_qs_3: DeviceBuffer::alloc(3 * 256 * 32)?,
+            d_xn_ds_3: DeviceBuffer::alloc(3 * 256 * 4)?,
+            d_raw_260_3: DeviceBuffer::alloc(3 * 260 * 4)?,
+            d_cur_3: DeviceBuffer::alloc(3 * 2048 * 4)?,
+            d_q8_qs_3: DeviceBuffer::alloc(3 * 64 * 32)?,
+            d_q8_ds_3: DeviceBuffer::alloc(3 * 64 * 4)?,
+            d_inject_3: DeviceBuffer::alloc(3 * 4 * 4)?,
+            d_qkv_3: DeviceBuffer::alloc(3 * 12288 * 4)?,
+            d_ba_3: DeviceBuffer::alloc(3 * 64 * 4)?,
+            d_q_ssm_3: DeviceBuffer::alloc(3 * 2048 * 4)?,
+            d_k_ssm_3: DeviceBuffer::alloc(3 * 2048 * 4)?,
+            d_v_ssm_3: DeviceBuffer::alloc(3 * 4096 * 4)?,
+            d_beta_3: DeviceBuffer::alloc(3 * 32 * 4)?,
+            d_gate_3: DeviceBuffer::alloc(3 * 32 * 4)?,
+            d_ssm_out_3: DeviceBuffer::alloc(3 * 4096 * 4)?,
+            d_ssm_qs_3: DeviceBuffer::alloc(3 * 128 * 32)?,
+            d_ssm_ds_3: DeviceBuffer::alloc(3 * 128 * 4)?,
+            d_q_full_3: DeviceBuffer::alloc(3 * 8192 * 4)?,
+            d_k_raw_3: DeviceBuffer::alloc(3 * 512 * 4)?,
+            d_v_raw_3: DeviceBuffer::alloc(3 * 512 * 4)?,
+            d_q_qsa_3: DeviceBuffer::alloc(3 * 4096 * 4)?,
+            d_gate_qsa_3: DeviceBuffer::alloc(3 * 4096 * 4)?,
+            d_qsa_out_3: DeviceBuffer::alloc(3 * 4096 * 4)?,
+            d_part_m_3: DeviceBuffer::alloc(3 * 16 * 32 * 4)?,
+            d_part_l_3: DeviceBuffer::alloc(3 * 16 * 32 * 4)?,
+            d_part_acc_3: DeviceBuffer::alloc(3 * 16 * 32 * 256 * 4)?,
+            d_router_logits_3: DeviceBuffer::alloc(3 * 257 * 4)?,
+            d_exp_ids_3: DeviceBuffer::alloc(3 * 8 * 4)?,
+            d_exp_w_3: DeviceBuffer::alloc(3 * 9 * 4)?,
+            d_moe_mid_qs_3: DeviceBuffer::alloc(3 * 144 * 32)?,
+            d_moe_mid_ds_3: DeviceBuffer::alloc(3 * 144 * 4)?,
+            d_logits_3: DeviceBuffer::alloc(3 * 248320 * 4)?,
+            d_argmax_val_3: DeviceBuffer::alloc(3 * 60 * 4)?,
+            d_argmax_idx_3: DeviceBuffer::alloc(3 * 60 * 4)?,
+            d_state_m3: DeviceBuffer::alloc(5 * 4)?, // [pos0, 0, pos0%9, (pos0+1)%9, (pos0+2)%9]
+            d_out_ids_3: PinnedBuffer::alloc(3 * 4)?,
+            ssm_m_backups,
+            ssm_conv_backups,
+            ple_hist_backup: DeviceBuffer::alloc(engine.ple_conv_hist.size)?,
+            ssm_m_snap0,
+            ssm_m_snap1,
+            ssm_conv_snap0,
+            ssm_conv_snap1,
+            ple_hist_snap0: DeviceBuffer::alloc(engine.ple_conv_hist.size)?,
+            ple_hist_snap1: DeviceBuffer::alloc(engine.ple_conv_hist.size)?,
+            fn_embed_m3, fn_hc_norm_m3, fn_q8_5row_m3, fn_hc_up_mix_m3, fn_q4_m3, fn_q4_hc_m3,
+            fn_f16_m3, fn_gdn_conv_m3, fn_gdn_step_m3, fn_qsa_rope_m3, fn_qsa_split_m3, fn_qsa_reduce_m3,
+            fn_router_gemv_m3, fn_router_sel_m3, fn_moe_gu_m3, fn_moe_down_m3, fn_argmax_s1_m3, fn_argmax_s2_m3,
+            graph_m3: None,
+        })
+    }
+
+    pub fn snapshot_states(&self, engine: &Qwen4Engine) -> mi50_hal::Result<()> {
+        for (dst, src) in self.ssm_m_backups.iter().zip(engine.ssm_m_states.iter()) {
+            dst.copy_from_device_async(src, src.size, &engine.stream)?;
+        }
+        for (dst, src) in self.ssm_conv_backups.iter().zip(engine.ssm_conv_states.iter()) {
+            dst.copy_from_device_async(src, src.size, &engine.stream)?;
+        }
+        self.ple_hist_backup.copy_from_device_async(&engine.ple_conv_hist, engine.ple_conv_hist.size, &engine.stream)?;
+        Ok(())
+    }
+
+    /// Ripristina istantaneamente lo stato SSM + PLE dopo il token accettato idx (0 = 1 tok, 1 = 2 tok)
+    /// tramite copie DtoD asincrone in VRAM (~0.15 ms) eliminando il replay forward_token (~11.5-23 ms).
+    pub fn restore_after_token(&self, engine: &Qwen4Engine, idx: usize) -> mi50_hal::Result<()> {
+        let (m_snaps, c_snaps, ple_snap) = if idx == 0 {
+            (&self.ssm_m_snap0, &self.ssm_conv_snap0, &self.ple_hist_snap0)
+        } else {
+            (&self.ssm_m_snap1, &self.ssm_conv_snap1, &self.ple_hist_snap1)
+        };
+        for (src, dst) in m_snaps.iter().zip(engine.ssm_m_states.iter()) {
+            dst.copy_from_device_async(src, src.size, &engine.stream)?;
+        }
+        for (src, dst) in c_snaps.iter().zip(engine.ssm_conv_states.iter()) {
+            dst.copy_from_device_async(src, src.size, &engine.stream)?;
+        }
+        engine.ple_conv_hist.copy_from_device_async(ple_snap, engine.ple_conv_hist.size, &engine.stream)?;
+        Ok(())
+    }
+
+    unsafe fn run_hc_mix_m3(&self, engine: &Qwen4Engine, wn_ptr: *mut c_void, wdi: &TensorBuf, wup: &TensorBuf, has_inject: bool) -> mi50_hal::Result<()> {
+        let (mut pr, mut wn, mut pxn, mut pxqs, mut pxds) = (
+            self.d_res_hc_3.ptr, wn_ptr, self.d_xn_3.ptr, self.d_xn_qs_3.ptr, self.d_xn_ds_3.ptr
+        );
+        self.fn_hc_norm_m3.launch((4, 3, 1), (256, 1, 1), 0, &engine.stream, &mut [
+            &mut pr as *mut _ as *mut c_void, &mut wn as *mut _ as *mut c_void,
+            &mut pxn as *mut _ as *mut c_void, &mut pxqs as *mut _ as *mut c_void, &mut pxds as *mut _ as *mut c_void,
+        ])?;
+
+        let mut rows_di: i32 = if has_inject { 260 } else { 256 };
+        let (mut wdi_qs, mut wdi_d, mut praw, mut kb256) = (wdi.qs_ptr, wdi.scale_ptr, self.d_raw_260_3.ptr, 256i32);
+        self.fn_q8_5row_m3.launch((52, 1, 1), (320, 1, 1), 0, &engine.stream, &mut [
+            &mut wdi_qs as *mut _ as *mut c_void, &mut wdi_d as *mut _ as *mut c_void,
+            &mut pxqs as *mut _ as *mut c_void, &mut pxds as *mut _ as *mut c_void,
+            &mut praw as *mut _ as *mut c_void, &mut rows_di as *mut _ as *mut c_void, &mut kb256 as *mut _ as *mut c_void,
+        ])?;
+
+        let mut pinj = if has_inject { self.d_inject_3.ptr } else { std::ptr::null_mut() };
+        let (mut wup_qs, mut wup_d, mut pc, mut pqs, mut pds) = (
+            wup.qs_ptr, wup.scale_ptr, self.d_cur_3.ptr, self.d_q8_qs_3.ptr, self.d_q8_ds_3.ptr
+        );
+        self.fn_hc_up_mix_m3.launch((32, 1, 1), (512, 1, 1), 0, &engine.stream, &mut [
+            &mut wup_qs as *mut _ as *mut c_void, &mut wup_d as *mut _ as *mut c_void,
+            &mut praw as *mut _ as *mut c_void, &mut pinj as *mut _ as *mut c_void,
+            &mut pxn as *mut _ as *mut c_void, &mut pc as *mut _ as *mut c_void,
+            &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+            &mut rows_di as *mut _ as *mut c_void,
+        ])?;
+        Ok(())
+    }
+
+    unsafe fn encode_graph_m3(&self, engine: &Qwen4Engine) -> mi50_hal::Result<()> {
+        let (mut pe, mut pr, mut pstate) = (self.d_emb_3.ptr, self.d_res_hc_3.ptr, self.d_state_m3.ptr);
+        self.fn_embed_m3.launch((3, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+            &mut pe as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
+        ])?;
+
+        let mut ssm_idx = 0usize;
+        let mut qsa_idx = 0usize;
+
+        for (il, layer) in engine.layers.iter().enumerate() {
+            // PLE Layer 1 per m = 0, 1, 2
+            if il == 1 {
+                for m in 0..3usize {
+                    let mut pple = self.d_ple_3.ptr.add(m * 2048 * 4);
+                    let (mut pqs_tmp, mut pds_tmp, mut nb64) = (engine.d_q8_qs.ptr, engine.d_q8_ds.ptr, 64i32);
+                    let (pk8, pv2) = (engine.d_ple_key_8192.ptr, engine.d_ple_val_2048.ptr);
+                    engine.fn_quant_lin.launch((1, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut pple as *mut _ as *mut c_void, &mut pqs_tmp as *mut _ as *mut c_void,
+                        &mut pds_tmp as *mut _ as *mut c_void, &mut nb64 as *mut _ as *mut c_void,
+                    ])?;
+                    engine.gemv_tb(&engine.ple_w.key, pple, pqs_tmp, pds_tmp, pk8, 8192, 2048)?;
+                    engine.gemv_tb(&engine.ple_w.value, pple, pqs_tmp, pds_tmp, pv2, 2048, 2048)?;
+                    let (mut pk8m, mut pv2m) = (pk8, pv2);
+                    let (mut nk, mut nq, mut nc, mut cw, mut ch) = (
+                        engine.ple_w.norm_key.ptr, engine.ple_w.norm_query.ptr, engine.ple_w.norm_conv.ptr,
+                        engine.ple_w.conv1d.ptr, engine.ple_conv_hist.ptr
+                    );
+                    let mut pstate_m = self.d_state_m3.ptr.add(m * 4);
+                    let mut pr_m = self.d_res_hc_3.ptr.add(m * 8192 * 4);
+                    engine.fn_ple_inject_g.launch((1, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut pk8m as *mut _ as *mut c_void, &mut pv2m as *mut _ as *mut c_void,
+                        &mut nk as *mut _ as *mut c_void, &mut nq as *mut _ as *mut c_void,
+                        &mut nc as *mut _ as *mut c_void, &mut cw as *mut _ as *mut c_void,
+                        &mut ch as *mut _ as *mut c_void, &mut pstate_m as *mut _ as *mut c_void,
+                        &mut pr_m as *mut _ as *mut c_void,
+                    ])?;
+                    // Salva snapshot PLE conv_hist dopo m=0 e m=1 (294 KB DtoD dentro il GraphExec)
+                    if m == 0 {
+                        self.ple_hist_snap0.copy_from_device_async(&engine.ple_conv_hist, engine.ple_conv_hist.size, &engine.stream)?;
+                    } else if m == 1 {
+                        self.ple_hist_snap1.copy_from_device_async(&engine.ple_conv_hist, engine.ple_conv_hist.size, &engine.stream)?;
+                    }
+                }
+            }
+
+            self.run_hc_mix_m3(engine, layer.hc_attn.norm.ptr, &layer.hc_attn.down_inject, &layer.hc_attn.up, true)?;
+            let (mut pqs, mut pds, mut pc) = (self.d_q8_qs_3.ptr, self.d_q8_ds_3.ptr, self.d_cur_3.ptr);
+
+            match &layer.attn {
+                AttnBlock::Ssm(ssm) => {
+                    let (mut wqs, mut wdm, mut pqkv, mut r12288, mut kb64) = (
+                        ssm.qkv_gate.qs_ptr, ssm.qkv_gate.scale_ptr, self.d_qkv_3.ptr, 12288i32, 64i32
+                    );
+                    self.fn_q4_m3.launch((12288 / 4, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut wqs as *mut _ as *mut c_void, &mut wdm as *mut _ as *mut c_void,
+                        &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+                        &mut pqkv as *mut _ as *mut c_void, &mut r12288 as *mut _ as *mut c_void, &mut kb64 as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut wba, mut pba, mut r64, mut k2048) = (ssm.beta_alpha.ptr(), self.d_ba_3.ptr, 64i32, 2048i32);
+                    self.fn_f16_m3.launch((64 / 4, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut wba as *mut _ as *mut c_void, &mut pc as *mut _ as *mut c_void,
+                        &mut pba as *mut _ as *mut c_void, &mut r64 as *mut _ as *mut c_void, &mut k2048 as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut cw, mut dt, mut sa, mut ch, mut cs0, mut cs1) = (
+                        ssm.conv1d.ptr, ssm.dt_bias.ptr, ssm.ssm_a.ptr, engine.ssm_conv_states[ssm_idx].ptr,
+                        self.ssm_conv_snap0[ssm_idx].ptr, self.ssm_conv_snap1[ssm_idx].ptr
+                    );
+                    let (mut pq, mut pk, mut pv, mut pb, mut pg) = (
+                        self.d_q_ssm_3.ptr, self.d_k_ssm_3.ptr, self.d_v_ssm_3.ptr, self.d_beta_3.ptr, self.d_gate_3.ptr
+                    );
+                    self.fn_gdn_conv_m3.launch((64, 1, 1), (128, 1, 1), 0, &engine.stream, &mut [
+                        &mut pqkv as *mut _ as *mut c_void, &mut pba as *mut _ as *mut c_void,
+                        &mut cw as *mut _ as *mut c_void, &mut dt as *mut _ as *mut c_void,
+                        &mut sa as *mut _ as *mut c_void, &mut ch as *mut _ as *mut c_void,
+                        &mut cs0 as *mut _ as *mut c_void, &mut cs1 as *mut _ as *mut c_void,
+                        &mut pstate as *mut _ as *mut c_void, &mut pq as *mut _ as *mut c_void,
+                        &mut pk as *mut _ as *mut c_void, &mut pv as *mut _ as *mut c_void,
+                        &mut pb as *mut _ as *mut c_void, &mut pg as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut sn, mut sm, mut sms0, mut sms1, mut pso) = (
+                        ssm.ssm_norm.ptr, engine.ssm_m_states[ssm_idx].ptr,
+                        self.ssm_m_snap0[ssm_idx].ptr, self.ssm_m_snap1[ssm_idx].ptr, self.d_ssm_out_3.ptr
+                    );
+                    self.fn_gdn_step_m3.launch((32, 1, 1), (128, 1, 1), 0, &engine.stream, &mut [
+                        &mut pq as *mut _ as *mut c_void, &mut pk as *mut _ as *mut c_void,
+                        &mut pv as *mut _ as *mut c_void, &mut pqkv as *mut _ as *mut c_void,
+                        &mut pb as *mut _ as *mut c_void, &mut pg as *mut _ as *mut c_void,
+                        &mut sn as *mut _ as *mut c_void, &mut sm as *mut _ as *mut c_void,
+                        &mut sms0 as *mut _ as *mut c_void, &mut sms1 as *mut _ as *mut c_void,
+                        &mut pso as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut psqs, mut psds, mut nb384) = (self.d_ssm_qs_3.ptr, self.d_ssm_ds_3.ptr, 384i32);
+                    engine.fn_quant_lin.launch((2, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut pso as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
+                        &mut psds as *mut _ as *mut c_void, &mut nb384 as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut oqs, mut odm, mut pinj, mut r2048, mut kb128) = (
+                        ssm.ssm_out.qs_ptr, ssm.ssm_out.scale_ptr, self.d_inject_3.ptr, 2048i32, 128i32
+                    );
+                    self.fn_q4_hc_m3.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut oqs as *mut _ as *mut c_void, &mut odm as *mut _ as *mut c_void,
+                        &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
+                        &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
+                        &mut r2048 as *mut _ as *mut c_void, &mut kb128 as *mut _ as *mut c_void,
+                    ])?;
+                    ssm_idx += 1;
+                }
+                AttnBlock::Qsa(qsa) => {
+                    let (mut pqf, mut pkr, mut pvr, mut kb64) = (self.d_q_full_3.ptr, self.d_k_raw_3.ptr, self.d_v_raw_3.ptr, 64i32);
+                    let (mut wq_q, mut wq_d, mut r8192) = (qsa.q_proj.as_ref().unwrap().qs_ptr, qsa.q_proj.as_ref().unwrap().scale_ptr, 8192i32);
+                    let (mut wk_q, mut wk_d, mut r512) = (qsa.k_proj.as_ref().unwrap().qs_ptr, qsa.k_proj.as_ref().unwrap().scale_ptr, 512i32);
+                    let (mut wv_q, mut wv_d) = (qsa.v_proj.as_ref().unwrap().qs_ptr, qsa.v_proj.as_ref().unwrap().scale_ptr);
+                    self.fn_q4_m3.launch((8192 / 4, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut wq_q as *mut _ as *mut c_void, &mut wq_d as *mut _ as *mut c_void,
+                        &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+                        &mut pqf as *mut _ as *mut c_void, &mut r8192 as *mut _ as *mut c_void, &mut kb64 as *mut _ as *mut c_void,
+                    ])?;
+                    self.fn_q4_m3.launch((512 / 4, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut wk_q as *mut _ as *mut c_void, &mut wk_d as *mut _ as *mut c_void,
+                        &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+                        &mut pkr as *mut _ as *mut c_void, &mut r512 as *mut _ as *mut c_void, &mut kb64 as *mut _ as *mut c_void,
+                    ])?;
+                    self.fn_q4_m3.launch((512 / 4, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut wv_q as *mut _ as *mut c_void, &mut wv_d as *mut _ as *mut c_void,
+                        &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+                        &mut pvr as *mut _ as *mut c_void, &mut r512 as *mut _ as *mut c_void, &mut kb64 as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut qnw, mut knw) = (qsa.q_norm.ptr, qsa.k_norm.ptr);
+                    let (mut pqo, mut pgo, mut pkc, mut pvc) = (
+                        self.d_q_qsa_3.ptr, self.d_gate_qsa_3.ptr, engine.qsa_k_caches[qsa_idx].ptr, engine.qsa_v_caches[qsa_idx].ptr
+                    );
+                    self.fn_qsa_rope_m3.launch((18, 3, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut pqf as *mut _ as *mut c_void, &mut pkr as *mut _ as *mut c_void, &mut pvr as *mut _ as *mut c_void,
+                        &mut qnw as *mut _ as *mut c_void, &mut knw as *mut _ as *mut c_void, &mut pstate as *mut _ as *mut c_void,
+                        &mut pqo as *mut _ as *mut c_void, &mut pgo as *mut _ as *mut c_void,
+                        &mut pkc as *mut _ as *mut c_void, &mut pvc as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut pm, mut pl, mut pacc, mut pqao) = (
+                        self.d_part_m_3.ptr, self.d_part_l_3.ptr, self.d_part_acc_3.ptr, self.d_qsa_out_3.ptr
+                    );
+                    self.fn_qsa_split_m3.launch((16, 16, 3), (64, 1, 1), 0, &engine.stream, &mut [
+                        &mut pqo as *mut _ as *mut c_void, &mut pkc as *mut _ as *mut c_void,
+                        &mut pvc as *mut _ as *mut c_void, &mut pstate as *mut _ as *mut c_void,
+                        &mut pm as *mut _ as *mut c_void, &mut pl as *mut _ as *mut c_void, &mut pacc as *mut _ as *mut c_void,
+                    ])?;
+                    self.fn_qsa_reduce_m3.launch((16, 3, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut pm as *mut _ as *mut c_void, &mut pl as *mut _ as *mut c_void, &mut pacc as *mut _ as *mut c_void,
+                        &mut pgo as *mut _ as *mut c_void, &mut pstate as *mut _ as *mut c_void, &mut pqao as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut psqs, mut psds, mut nb384) = (self.d_ssm_qs_3.ptr, self.d_ssm_ds_3.ptr, 384i32);
+                    engine.fn_quant_lin.launch((2, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut pqao as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
+                        &mut psds as *mut _ as *mut c_void, &mut nb384 as *mut _ as *mut c_void,
+                    ])?;
+                    let (mut oqs, mut odm, mut pinj, mut r2048, mut kb128) = (
+                        qsa.out_proj.qs_ptr, qsa.out_proj.scale_ptr, self.d_inject_3.ptr, 2048i32, 128i32
+                    );
+                    self.fn_q4_hc_m3.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                        &mut oqs as *mut _ as *mut c_void, &mut odm as *mut _ as *mut c_void,
+                        &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
+                        &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
+                        &mut r2048 as *mut _ as *mut c_void, &mut kb128 as *mut _ as *mut c_void,
+                    ])?;
+                    qsa_idx += 1;
+                }
+            }
+
+            // MoE M=3
+            self.run_hc_mix_m3(engine, layer.hc_ffn.norm.ptr, &layer.hc_ffn.down_inject, &layer.hc_ffn.up, true)?;
+            let (mut wgi, mut wgish, mut prlog, mut peids, mut pew) = (
+                layer.ffn_gate_inp.ptr, layer.ffn_gate_inp_shexp.ptr, self.d_router_logits_3.ptr,
+                self.d_exp_ids_3.ptr, self.d_exp_w_3.ptr
+            );
+            self.fn_router_gemv_m3.launch((32, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                &mut wgi as *mut _ as *mut c_void, &mut wgish as *mut _ as *mut c_void,
+                &mut pc as *mut _ as *mut c_void, &mut prlog as *mut _ as *mut c_void,
+            ])?;
+            self.fn_router_sel_m3.launch((1, 3, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                &mut prlog as *mut _ as *mut c_void, &mut peids as *mut _ as *mut c_void, &mut pew as *mut _ as *mut c_void,
+            ])?;
+            let (mut pmid_qs, mut pmid_ds, mut pinj) = (self.d_moe_mid_qs_3.ptr, self.d_moe_mid_ds_3.ptr, self.d_inject_3.ptr);
+            let (mut wg_qs, mut wg_dm) = (layer.ffn_gate_exps.qs_ptr, layer.ffn_gate_exps.scale_ptr);
+            let (mut wu_qs, mut wu_dm) = (layer.ffn_up_exps.qs_ptr, layer.ffn_up_exps.scale_ptr);
+            let (mut wd_qs, mut wd_dm) = (layer.ffn_down_exps.qs_ptr, layer.ffn_down_exps.scale_ptr);
+            let (mut wgsh_qs, mut wgsh_d) = (layer.ffn_gate_shexp.qs_ptr, layer.ffn_gate_shexp.scale_ptr);
+            let (mut wush_qs, mut wush_d) = (layer.ffn_up_shexp.qs_ptr, layer.ffn_up_shexp.scale_ptr);
+            let (mut wdsh_qs, mut wdsh_d) = (layer.ffn_down_shexp.qs_ptr, layer.ffn_down_shexp.scale_ptr);
+            self.fn_moe_gu_m3.launch((16, 9, 3), (256, 1, 1), 0, &engine.stream, &mut [
+                &mut wg_qs as *mut _ as *mut c_void, &mut wg_dm as *mut _ as *mut c_void,
+                &mut wu_qs as *mut _ as *mut c_void, &mut wu_dm as *mut _ as *mut c_void,
+                &mut wgsh_qs as *mut _ as *mut c_void, &mut wgsh_d as *mut _ as *mut c_void,
+                &mut wush_qs as *mut _ as *mut c_void, &mut wush_d as *mut _ as *mut c_void,
+                &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+                &mut peids as *mut _ as *mut c_void, &mut pmid_qs as *mut _ as *mut c_void,
+                &mut pmid_ds as *mut _ as *mut c_void,
+            ])?;
+            self.fn_moe_down_m3.launch((128, 3, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                &mut wd_qs as *mut _ as *mut c_void, &mut wd_dm as *mut _ as *mut c_void,
+                &mut wdsh_qs as *mut _ as *mut c_void, &mut wdsh_d as *mut _ as *mut c_void,
+                &mut pmid_qs as *mut _ as *mut c_void, &mut pmid_ds as *mut _ as *mut c_void,
+                &mut peids as *mut _ as *mut c_void, &mut pew as *mut _ as *mut c_void,
+                &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
+            ])?;
+        }
+
+        // Output Head M=3 + Argmax M=3
+        self.run_hc_mix_m3(engine, engine.out_hc_norm.ptr, &engine.out_hc_down, &engine.out_hc_up, false)?;
+        let (mut wout_qs, mut wout_dm, mut pqs, mut pds, mut plog, mut r248320, mut kb64) = (
+            engine.out_weight.qs_ptr, engine.out_weight.scale_ptr, self.d_q8_qs_3.ptr, self.d_q8_ds_3.ptr,
+            self.d_logits_3.ptr, 248320i32, 64i32
+        );
+        self.fn_q4_m3.launch((248320 / 4, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
+            &mut wout_qs as *mut _ as *mut c_void, &mut wout_dm as *mut _ as *mut c_void,
+            &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+            &mut plog as *mut _ as *mut c_void, &mut r248320 as *mut _ as *mut c_void, &mut kb64 as *mut _ as *mut c_void,
+        ])?;
+        let (mut pav, mut pai, mut pout) = (self.d_argmax_val_3.ptr, self.d_argmax_idx_3.ptr, self.d_out_ids_3.ptr);
+        self.fn_argmax_s1_m3.launch((60, 3, 1), (256, 1, 1), 0, &engine.stream, &mut [
+            &mut plog as *mut _ as *mut c_void, &mut pav as *mut _ as *mut c_void, &mut pai as *mut _ as *mut c_void,
+        ])?;
+        self.fn_argmax_s2_m3.launch((1, 3, 1), (64, 1, 1), 0, &engine.stream, &mut [
+            &mut pav as *mut _ as *mut c_void, &mut pai as *mut _ as *mut c_void, &mut pout as *mut _ as *mut c_void,
+        ])?;
+        Ok(())
+    }
+
+    /// Verifica 3 token consecutivi [t0, t1, t2] a partire da pos0 in 1 singolo GraphExec M=3.
+    /// Restituisce [pred_after_t0, pred_after_t1, pred_after_t2] e lascia d_res_hc_3 popolato (h_trunk per m=0,1,2).
+    pub fn verify_step_m3(&mut self, engine: &mut Qwen4Engine, tokens: [i32; 3], pos0: i32) -> mi50_hal::Result<[i32; 3]> {
+        let mut emb_3 = vec![0.0f32; 3 * 2048];
+        let mut ple_3 = vec![0.0f32; 3 * 2048];
+        let mut p1 = engine.prev1;
+        let mut p2 = engine.prev2;
+        for m in 0..3usize {
+            let t = tokens[m];
+            let off = (t as usize) * engine.tok_embd_row_bytes;
+            dequantize_row(&engine.tok_embd_bytes[off..off + engine.tok_embd_row_bytes], engine.tok_embd_type, &mut emb_3[m * 2048..(m + 1) * 2048]);
+            engine.ple.lookup_f32(t, p1, p2, &mut ple_3[m * 2048..(m + 1) * 2048]);
+            p2 = p1;
+            p1 = Some(t);
+        }
+        self.d_emb_3.copy_from_host(&emb_3, &engine.stream)?;
+        self.d_ple_3.copy_from_host(&ple_3, &engine.stream)?;
+
+        // state_m3 = [pos0, 0, hist9_0, hist9_1, hist9_2] (5 int -> alloc 20B!)
+        let st = [pos0, 0i32, pos0 % 9, (pos0 + 1) % 9, (pos0 + 2) % 9];
+        if self.d_state_m3.size < 20 {
+            self.d_state_m3 = DeviceBuffer::alloc(20)?;
+        }
+        self.d_state_m3.copy_from_host(&st, &engine.stream)?;
+
+        if self.graph_m3.is_none() {
+            engine.stream.synchronize()?;
+            let exec = GraphExec::capture(&engine.stream, || unsafe { self.encode_graph_m3(engine) })?;
+            self.graph_m3 = Some(exec);
+        }
+        self.graph_m3.as_ref().unwrap().launch(&engine.stream)?;
+        engine.stream.synchronize()?;
+        let s = self.d_out_ids_3.as_slice_mut::<i32>(3);
+        Ok([s[0], s[1], s[2]])
+    }
+}
+

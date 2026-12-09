@@ -1,0 +1,17 @@
+[package]
+name = "qwen4-format"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+half = "2.4"
+memmap2 = "0.9"
+thiserror = "2.0"
+
+[[bin]]
+name = "test-format"
+path = "src/bin/test_format.rs"
+
+[[bin]]
+name = "pack-mi50"
+path = "src/bin/pack_mi50.rs"

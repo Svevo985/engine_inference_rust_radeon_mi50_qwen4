@@ -1,0 +1,8 @@
+06-hc-smallk — due fix sul percorso HC (81 chiamate/token):
+1) q8_soa_gemv_multirow: la proiezione "up" (8192 righe x K=256, k_blocks=8)
+   usava q8_soa_gemv_sdot4 con 1 wave/riga -> solo 8 lane su 64 attive.
+   Ora 8 righe per Wave64 (8 lane/riga x 8 k-block), riduzione row8_sum_dpp
+   (DPP row_shr 1/2/4; la somma del gruppo g sta nel registro della lane 8g).
+   gemv_tb dispatcha su multirow quando dtype==Q8SoA e k_blocks < 64.
+2) quantize_f32_to_q8_lin: amax con carichi float4 (stesso risultato bit-per-bit).
+Armetria: stessa somma sdot4 per riga, stessi bit di output attesi.

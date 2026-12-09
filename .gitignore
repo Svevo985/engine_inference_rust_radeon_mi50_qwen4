@@ -1,0 +1,32 @@
+# Build artifacts
+target/
+target_vik/
+**/*.rs.bk
+
+# Model weights & packed binaries
+*.mi50q
+*.gguf
+*.bin
+*.safetensors
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# Claude / local automation & session state
+CLAUDE.md
+.claude/
+MASTER_PLAN.md
+bench/SESSION_ID
+bench/.sentinel_iters
+bench/SENTINEL_STATUS.txt
+bench/RESUME_TASK.md
+bench/boot_autostart.sh
+bench/start_auto_qwen.sh
+bench/sentinel.sh
+bench/restore_llama.sh
+bench/stage/
+bench/results/_snapshots/
+bench/results/*.json
+bench/results/*.txt
+bench/results/invalid_flatpath/

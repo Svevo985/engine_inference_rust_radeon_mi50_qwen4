@@ -1,0 +1,9 @@
+[package]
+name = "qwen4-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+qwen4-core = { path = "../qwen4-core" }
+qwen4-format = { path = "../qwen4-format" }
+mi50-hal = { path = "../mi50-hal" }

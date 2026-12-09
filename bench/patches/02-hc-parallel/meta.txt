@@ -1,0 +1,7 @@
+P02 hc-parallel — Checklist A2 (parte 1)
+File: moe_hc.hip (hc_gate_mix_quant, hc_combine), engine.rs (launch config x3)
+Prima: entrambi su grid(1,1,1) (1 sola CU su 60), hc_gate_mix_quant con s_mix[2048]
+da 8 KB LDS e barriera single-WG.
+Dopo: grid(8,1,1) block(256) — 1 WG per chunk di 256 elementi; quantizzazione
+per-WG con s_blk[256] (1 KB). Cumulativo su P01.
+Atteso: hc_mix+comb 8.2 ms -> ~2-3 ms.
