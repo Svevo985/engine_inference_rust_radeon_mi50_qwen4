@@ -842,7 +842,8 @@ extern "C" __global__ void qsa_qkv_rope_store_g(
     float*       __restrict__ q_out, float* __restrict__ gate_out,
     half*        __restrict__ k_cache, half* __restrict__ v_cache
 ) {
-    int pos = state[0];
+    int kv_pos = state[0];
+    int rope_pos = state[5];
     __shared__ float s_red[4];
     __shared__ float s_vec[256];
     int b = blockIdx.x, tid = threadIdx.x, wave_id = tid >> 6, lane = tid & 63;
@@ -858,7 +859,7 @@ extern "C" __global__ void qsa_qkv_rope_store_g(
     float out_v = s_vec[tid];
     if (tid < 64) {
         int pair = tid & 31;
-        float theta = (float)pos * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
+        float theta = (float)rope_pos * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
         float c = cosf(theta), s = sinf(theta);
         float x0 = s_vec[pair], x1 = s_vec[pair + 32];
         out_v = (tid < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
@@ -868,7 +869,7 @@ extern "C" __global__ void qsa_qkv_rope_store_g(
         gate_out[b * 256 + tid] = q_full[b * 512 + 256 + tid];
     } else {
         int kv = b - 16;
-        size_t coff = ((size_t)pos * 2 + kv) * 256 + tid;
+        size_t coff = ((size_t)kv_pos * 2 + kv) * 256 + tid;
         k_cache[coff] = __float2half(out_v);
         v_cache[coff] = __float2half(v_raw[kv * 256 + tid]);
     }
@@ -1073,7 +1074,7 @@ void qsa_indexer_prep_g(
         float out_v = s_vec[tid];
         if (tid < 64) {
             int pair = tid & 31;
-            float theta = (float)state[0] * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
+            float theta = (float)state[5] * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
             float c = cosf(theta), s = sinf(theta);
             float x0 = s_vec[pair], x1 = s_vec[pair + 32];
             out_v = (tid < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
@@ -1105,8 +1106,10 @@ void qsa_indexer_prep_g(
     float out_v = s_vec[tid];
     if (tid < 64) {
         int pair = tid & 31;
-        int pool_pos = pos & ~3;
-        float theta = (float)pool_pos * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
+        int mpos = (pair % 3 == 1 && pair < 33) ? state[7]
+                 : (pair % 3 == 2 && pair < 30) ? state[8]
+                 : state[6];
+        float theta = (float)mpos * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
         float c = cosf(theta), s = sinf(theta);
         float x0 = s_vec[pair], x1 = s_vec[pair + 32];
         out_v = (tid < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);

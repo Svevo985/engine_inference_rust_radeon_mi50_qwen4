@@ -30,3 +30,4 @@ bench/results/_snapshots/
 bench/results/*.json
 bench/results/*.txt
 bench/results/invalid_flatpath/
+*.bak

@@ -13,6 +13,7 @@ pub struct PleEngine<'a> {
     head_dim: usize,
     n_heads: usize,
     eos_token_id: i32,
+    pub image_token_id: i32,
     multipliers: [u64; 3],
     head_offsets: Vec<u64>,
     head_vocab_sizes: Vec<u64>,
@@ -29,6 +30,8 @@ impl<'a> PleEngine<'a> {
 
         let eos_token_id = model.kv.get("qwen4exp.ple.eos_token_id")
             .and_then(|v| v.as_u32()).unwrap_or(248044) as i32;
+        let image_token_id = model.kv.get("qwen4exp.ple.image_token_id")
+            .and_then(|v| v.as_u32()).unwrap_or(248056) as i32;
         let mults = model.kv.get("qwen4exp.ple.layer_multipliers")
             .and_then(|v| v.as_u64_array())
             .expect("Missing ple.layer_multipliers");
@@ -46,6 +49,7 @@ impl<'a> PleEngine<'a> {
             head_dim,
             n_heads: head_offsets.len(),
             eos_token_id,
+            image_token_id,
             multipliers: [mults[0], mults[1], mults[2]],
             head_offsets,
             head_vocab_sizes,

@@ -11,15 +11,14 @@ fn upload_tb(mi50: &Mi50File, name: &str, stream: &Stream) -> mi50_hal::Result<T
     let s = mi50.tensor_slice(name);
     let buf = DeviceBuffer::alloc(s.len())?;
     buf.copy_from_host(s, stream)?;
-    let qs_ptr = buf.ptr;
-    let scale_ptr = unsafe {
+    let (qs_ptr, qh_ptr, scale_ptr) = unsafe {
         match meta.dtype {
-            4 => buf.ptr.add((s.len() / 20) * 16),
-            8 => buf.ptr.add((s.len() / 34) * 32),
-            _ => std::ptr::null_mut(),
+            4 => (buf.ptr, std::ptr::null_mut(), buf.ptr.add((s.len() / 20) * 16)),
+            8 => (buf.ptr, std::ptr::null_mut(), buf.ptr.add((s.len() / 34) * 32)),
+            _ => (buf.ptr, std::ptr::null_mut(), std::ptr::null_mut()),
         }
     };
-    Ok(TensorBuf { buf, dtype: meta.dtype, qs_ptr, scale_ptr })
+    Ok(TensorBuf { buf, dtype: meta.dtype, qs_ptr, qh_ptr, scale_ptr })
 }
 
 fn upload_tensor(mi50: &Mi50File, name: &str, stream: &Stream) -> mi50_hal::Result<DeviceBuffer> {
@@ -138,7 +137,7 @@ impl MtpHead {
             d_eh_qs: DeviceBuffer::alloc(4 * 128 * 32)?,
             d_eh_ds: DeviceBuffer::alloc(4 * 128 * 4)?,
             h_emb_pinned: PinnedBuffer::alloc(2048 * 4)?,
-            h_state_pinned: PinnedBuffer::alloc(5 * 4)?,
+            h_state_pinned: PinnedBuffer::alloc(9 * 4)?,
             draft_graph: None,
             kv_graph: None,
         })
@@ -331,12 +330,19 @@ impl MtpHead {
 
         let n_sel = (pos + 1).min(2048);
         let n_split = ((n_sel + 127) / 128).clamp(1, 32);
-        let st = self.h_state_pinned.as_slice_mut::<i32>(5);
+        let st = self.h_state_pinned.as_slice_mut::<i32>(9);
+        let tyx = [engine.rope_pos, engine.rope_pos, engine.rope_pos];
+        let blk0_tyx = engine.pos_tyx_history.get((pos & !3) as usize).copied().unwrap_or([pos & !3; 3]);
         st[0] = pos;
         st[1] = pos % 3;
         st[2] = pos % 9;
         st[3] = n_sel;
         st[4] = n_split;
+        st[5] = engine.rope_pos;
+        st[6] = blk0_tyx[0];
+        st[7] = blk0_tyx[1];
+        st[8] = blk0_tyx[2];
+        let _ = tyx;
         engine.d_step_state.copy_from_host(st, &engine.stream)?;
         Ok(())
     }

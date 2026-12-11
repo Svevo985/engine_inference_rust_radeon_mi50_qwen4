@@ -42,6 +42,33 @@ impl GgufValue {
             _ => None,
         }
     }
+    pub fn as_f32(&self) -> Option<f32> {
+        match self {
+            GgufValue::F32(v) => Some(*v),
+            GgufValue::F64(v) => Some(*v as f32),
+            GgufValue::I32(v) => Some(*v as f32),
+            GgufValue::U32(v) => Some(*v as f32),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            GgufValue::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            GgufValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    pub fn as_f32_array(&self) -> Option<Vec<f32>> {
+        match self {
+            GgufValue::Array(arr) => arr.iter().map(|x| x.as_f32()).collect(),
+            _ => None,
+        }
+    }
     pub fn as_u64_array(&self) -> Option<Vec<u64>> {
         match self {
             GgufValue::Array(arr) => arr.iter().map(|x| match x {

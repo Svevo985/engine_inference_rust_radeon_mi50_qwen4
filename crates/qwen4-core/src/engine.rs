@@ -11,31 +11,49 @@ pub struct TensorBuf {
     pub buf: DeviceBuffer,
     pub dtype: u32,
     pub qs_ptr: *mut c_void,
+    pub qh_ptr: *mut c_void,
     pub scale_ptr: *mut c_void,
 }
 impl TensorBuf { pub fn ptr(&self) -> *mut c_void { self.buf.ptr } }
 
-fn upload_tb(mi50: &Mi50File, name: &str, stream: &Stream) -> mi50_hal::Result<TensorBuf> {
+fn copy_staged(dst: &DeviceBuffer, bytes: &[u8], stage: &mut PinnedBuffer, stream: &Stream) -> mi50_hal::Result<()> {
+    let chunk = stage.size;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let len = (bytes.len() - off).min(chunk);
+        stage.as_slice_mut::<u8>(len).copy_from_slice(&bytes[off..off + len]);
+        dst.copy_from_host_at(&stage.as_slice_mut::<u8>(len), off, stream)?;
+        stream.synchronize()?;
+        off += len;
+    }
+    Ok(())
+}
+
+fn upload_tb(mi50: &Mi50File, name: &str, stage: &mut PinnedBuffer, stream: &Stream) -> mi50_hal::Result<TensorBuf> {
     let meta = &mi50.tensors[name];
     let s = mi50.tensor_slice(name);
     let buf = DeviceBuffer::alloc(s.len())?;
-    buf.copy_from_host(s, stream)?;
-    // Calcolo puntatori piani separati nel layout v2 SoA (qs contigui seguiti da scale/min contigui)
+    copy_staged(&buf, s, stage, stream)?;
+    // Calcolo puntatori piani separati nel layout SoA (qs contigui, opzionale qh, poi scale/min)
     let qs_ptr = buf.ptr;
-    let scale_ptr = unsafe {
+    let (qh_ptr, scale_ptr) = unsafe {
         match meta.dtype {
-            4 => buf.ptr.add((s.len() / 20) * 16), // Q4SoA: 16B qs + 4B half2 dm per blocco
-            8 => buf.ptr.add((s.len() / 34) * 32), // Q8SoA: 32B qs + 2B half d per blocco
-            _ => std::ptr::null_mut(),
+            4 => (std::ptr::null_mut(), buf.ptr.add((s.len() / 20) * 16)), // Q4SoA: 16B qs + 4B half2 dm
+            5 => (
+                buf.ptr.add((s.len() / 24) * 16),                           // Q5SoA: 16B qs + 4B qh + 4B dm
+                buf.ptr.add((s.len() / 24) * 20),
+            ),
+            8 => (std::ptr::null_mut(), buf.ptr.add((s.len() / 34) * 32)), // Q8SoA: 32B qs + 2B half d
+            _ => (std::ptr::null_mut(), std::ptr::null_mut()),
         }
     };
-    Ok(TensorBuf { buf, dtype: meta.dtype, qs_ptr, scale_ptr })
+    Ok(TensorBuf { buf, dtype: meta.dtype, qs_ptr, qh_ptr, scale_ptr })
 }
 
-fn upload_tensor(mi50: &Mi50File, name: &str, stream: &Stream) -> mi50_hal::Result<DeviceBuffer> {
+fn upload_tensor(mi50: &Mi50File, name: &str, stage: &mut PinnedBuffer, stream: &Stream) -> mi50_hal::Result<DeviceBuffer> {
     let s = mi50.tensor_slice(name);
     let buf = DeviceBuffer::alloc(s.len())?;
-    buf.copy_from_host(s, stream)?;
+    copy_staged(&buf, s, stage, stream)?;
     Ok(buf)
 }
 
@@ -119,7 +137,11 @@ pub struct Qwen4Engine<'a> {
     pub fn_router_gemv_f16: Function, pub fn_router_sel_w64: Function,
     pub fn_q4_5row: Function, pub fn_hc_silu_up_mix_q4: Function,
     pub fn_moe_gu_q4_all: Function, pub fn_moe_down_hc_q4: Function,
+    pub fn_q5_soa: Function, pub fn_q5_soa_hc_lds: Function, pub fn_q5_5row: Function,
+    pub fn_hc_silu_up_mix_q5: Function, pub fn_moe_gu_q5_all: Function, pub fn_moe_down_hc_q5: Function,
     pub h_emb_pinned: PinnedBuffer, pub h_ple_pinned: PinnedBuffer, pub h_state_pinned: PinnedBuffer,
+    pub rope_pos: i32,
+    pub pos_tyx_history: Vec<[i32; 3]>,
     pub prefill_ctx: Option<crate::prefill::PrefillContext>,
 }
 
@@ -169,6 +191,12 @@ impl<'a> Qwen4Engine<'a> {
         let fn_hc_silu_up_mix_q4 = mod_moe.get_function("hc_fused_silu_up_mix_q4")?;
         let fn_moe_gu_q4_all = mod_moe.get_function("moe_gate_up_swiglu_q4_all")?;
         let fn_moe_down_hc_q4 = mod_moe.get_function("moe_down_sdot4_hc_q4")?;
+        let fn_q5_soa = mod_moe.get_function("q5_soa_gemv_sdot4")?;
+        let fn_q5_soa_hc_lds = mod_moe.get_function("q5_soa_gemv_sdot4_hc_lds")?;
+        let fn_q5_5row = mod_moe.get_function("q5_soa_gemv_5row")?;
+        let fn_hc_silu_up_mix_q5 = mod_moe.get_function("hc_fused_silu_up_mix_q5")?;
+        let fn_moe_gu_q5_all = mod_moe.get_function("moe_gate_up_swiglu_q5_all")?;
+        let fn_moe_down_hc_q5 = mod_moe.get_function("moe_down_sdot4_hc_q5")?;
         std::mem::forget(mod_moe);
 
         let fn_embed_init = mod_seq.get_function("embed_init_hc")?;
@@ -194,13 +222,15 @@ impl<'a> Qwen4Engine<'a> {
         let fn_qsa_idx_top_g = mod_seq.get_function("qsa_indexer_select_top2048_g")?;
         std::mem::forget(mod_seq);
 
+        let mut stage = PinnedBuffer::alloc(16 * 1024 * 1024)?;
+
         let ple_w = PleWeights {
-            key: upload_tb(&mi50, "blk.1.ple_key.weight", &stream)?,
-            value: upload_tb(&mi50, "blk.1.ple_value.weight", &stream)?,
-            norm_key: upload_tensor(&mi50, "blk.1.ple_norm_key.weight", &stream)?,
-            norm_query: upload_tensor(&mi50, "blk.1.ple_norm_query.weight", &stream)?,
-            norm_conv: upload_tensor(&mi50, "blk.1.ple_norm_conv.weight", &stream)?,
-            conv1d: upload_tensor(&mi50, "blk.1.ple_conv1d.weight", &stream)?,
+            key: upload_tb(&mi50, "blk.1.ple_key.weight", &mut stage, &stream)?,
+            value: upload_tb(&mi50, "blk.1.ple_value.weight", &mut stage, &stream)?,
+            norm_key: upload_tensor(&mi50, "blk.1.ple_norm_key.weight", &mut stage, &stream)?,
+            norm_query: upload_tensor(&mi50, "blk.1.ple_norm_query.weight", &mut stage, &stream)?,
+            norm_conv: upload_tensor(&mi50, "blk.1.ple_norm_conv.weight", &mut stage, &stream)?,
+            conv1d: upload_tensor(&mi50, "blk.1.ple_conv1d.weight", &mut stage, &stream)?,
         };
         let ple_conv_hist = DeviceBuffer::alloc(9 * 8192 * 4)?;
         ple_conv_hist.zero(&stream)?;
@@ -217,9 +247,9 @@ impl<'a> Qwen4Engine<'a> {
 
         for i in 0..40 {
             let hc_attn = HcWeights {
-                norm: upload_tensor(&mi50, &format!("blk.{i}.hc_attn_norm.weight"), &stream)?,
-                down_inject: upload_tb(&mi50, &format!("blk.{i}.hc_attn_down_inject.weight"), &stream)?,
-                up: upload_tb(&mi50, &format!("blk.{i}.hc_attn_up.weight"), &stream)?,
+                norm: upload_tensor(&mi50, &format!("blk.{i}.hc_attn_norm.weight"), &mut stage, &stream)?,
+                down_inject: upload_tb(&mi50, &format!("blk.{i}.hc_attn_down_inject.weight"), &mut stage, &stream)?,
+                up: upload_tb(&mi50, &format!("blk.{i}.hc_attn_up.weight"), &mut stage, &stream)?,
             };
             let is_ssm = (i + 1) % 4 != 0;
             let attn = if is_ssm {
@@ -228,13 +258,13 @@ impl<'a> Qwen4Engine<'a> {
                 cs.zero(&stream)?; ms.zero(&stream)?;
                 ssm_conv_states.push(cs); ssm_m_states.push(ms);
                 AttnBlock::Ssm(SsmWeights {
-                    qkv_gate: upload_tb(&mi50, &format!("blk.{i}.attn_qkv_gate.weight"), &stream)?,
-                    beta_alpha: upload_tb(&mi50, &format!("blk.{i}.ssm_beta_alpha.weight"), &stream)?,
-                    conv1d: upload_tensor(&mi50, &format!("blk.{i}.ssm_conv1d.weight"), &stream)?,
-                    dt_bias: upload_tensor(&mi50, &format!("blk.{i}.ssm_dt.bias"), &stream)?,
-                    ssm_a: upload_tensor(&mi50, &format!("blk.{i}.ssm_a"), &stream)?,
-                    ssm_norm: upload_tensor(&mi50, &format!("blk.{i}.ssm_norm.weight"), &stream)?,
-                    ssm_out: upload_tb(&mi50, &format!("blk.{i}.ssm_out.weight"), &stream)?,
+                    qkv_gate: upload_tb(&mi50, &format!("blk.{i}.attn_qkv_gate.weight"), &mut stage, &stream)?,
+                    beta_alpha: upload_tb(&mi50, &format!("blk.{i}.ssm_beta_alpha.weight"), &mut stage, &stream)?,
+                    conv1d: upload_tensor(&mi50, &format!("blk.{i}.ssm_conv1d.weight"), &mut stage, &stream)?,
+                    dt_bias: upload_tensor(&mi50, &format!("blk.{i}.ssm_dt.bias"), &mut stage, &stream)?,
+                    ssm_a: upload_tensor(&mi50, &format!("blk.{i}.ssm_a"), &mut stage, &stream)?,
+                    ssm_norm: upload_tensor(&mi50, &format!("blk.{i}.ssm_norm.weight"), &mut stage, &stream)?,
+                    ssm_out: upload_tb(&mi50, &format!("blk.{i}.ssm_out.weight"), &mut stage, &stream)?,
                 })
             } else {
                 let kc = DeviceBuffer::alloc(max_ctx * 2 * 256 * 2)?;
@@ -248,51 +278,56 @@ impl<'a> Qwen4Engine<'a> {
                 qsa_idx_k_rings.push(kr); qsa_idx_pool_qs.push(pqs); qsa_idx_pool_d.push(pd);
                 let qkv_name = format!("blk.{i}.attn_qkv.weight");
                 let (qkv_proj, q_proj, k_proj, v_proj) = if mi50.tensors.contains_key(&qkv_name) {
-                    (Some(upload_tb(&mi50, &qkv_name, &stream)?), None, None, None)
+                    (Some(upload_tb(&mi50, &qkv_name, &mut stage, &stream)?), None, None, None)
                 } else {
                     (
                         None,
-                        Some(upload_tb(&mi50, &format!("blk.{i}.attn_q.weight"), &stream)?),
-                        Some(upload_tb(&mi50, &format!("blk.{i}.attn_k.weight"), &stream)?),
-                        Some(upload_tb(&mi50, &format!("blk.{i}.attn_v.weight"), &stream)?),
+                        Some(upload_tb(&mi50, &format!("blk.{i}.attn_q.weight"), &mut stage, &stream)?),
+                        Some(upload_tb(&mi50, &format!("blk.{i}.attn_k.weight"), &mut stage, &stream)?),
+                        Some(upload_tb(&mi50, &format!("blk.{i}.attn_v.weight"), &mut stage, &stream)?),
                     )
                 };
                 AttnBlock::Qsa(QsaWeights {
                     qkv_proj, q_proj, k_proj, v_proj,
-                    q_norm: upload_tensor(&mi50, &format!("blk.{i}.attn_q_norm.weight"), &stream)?,
-                    k_norm: upload_tensor(&mi50, &format!("blk.{i}.attn_k_norm.weight"), &stream)?,
-                    out_proj: upload_tb(&mi50, &format!("blk.{i}.attn_output.weight"), &stream)?,
-                    idx_q_proj: upload_tb(&mi50, &format!("blk.{i}.indexer.q_proj.weight"), &stream)?,
-                    idx_k_proj: upload_tb(&mi50, &format!("blk.{i}.indexer.k_proj.weight"), &stream)?,
-                    idx_q_norm: upload_tensor(&mi50, &format!("blk.{i}.indexer.q_norm.weight"), &stream)?,
-                    idx_k_norm: upload_tensor(&mi50, &format!("blk.{i}.indexer.k_norm.weight"), &stream)?,
+                    q_norm: upload_tensor(&mi50, &format!("blk.{i}.attn_q_norm.weight"), &mut stage, &stream)?,
+                    k_norm: upload_tensor(&mi50, &format!("blk.{i}.attn_k_norm.weight"), &mut stage, &stream)?,
+                    out_proj: upload_tb(&mi50, &format!("blk.{i}.attn_output.weight"), &mut stage, &stream)?,
+                    idx_q_proj: upload_tb(&mi50, &format!("blk.{i}.indexer.q_proj.weight"), &mut stage, &stream)?,
+                    idx_k_proj: upload_tb(&mi50, &format!("blk.{i}.indexer.k_proj.weight"), &mut stage, &stream)?,
+                    idx_q_norm: upload_tensor(&mi50, &format!("blk.{i}.indexer.q_norm.weight"), &mut stage, &stream)?,
+                    idx_k_norm: upload_tensor(&mi50, &format!("blk.{i}.indexer.k_norm.weight"), &mut stage, &stream)?,
                 })
             };
             let hc_ffn = HcWeights {
-                norm: upload_tensor(&mi50, &format!("blk.{i}.hc_ffn_norm.weight"), &stream)?,
-                down_inject: upload_tb(&mi50, &format!("blk.{i}.hc_ffn_down_inject.weight"), &stream)?,
-                up: upload_tb(&mi50, &format!("blk.{i}.hc_ffn_up.weight"), &stream)?,
+                norm: upload_tensor(&mi50, &format!("blk.{i}.hc_ffn_norm.weight"), &mut stage, &stream)?,
+                down_inject: upload_tb(&mi50, &format!("blk.{i}.hc_ffn_down_inject.weight"), &mut stage, &stream)?,
+                up: upload_tb(&mi50, &format!("blk.{i}.hc_ffn_up.weight"), &mut stage, &stream)?,
             };
             let gi_name = format!("blk.{i}.ffn_gate_inp.weight");
             let ffn_gate_inp_dtype = mi50.tensors[&gi_name].dtype;
             layers.push(LayerWeights {
                 hc_attn, attn, hc_ffn,
-                ffn_gate_inp: upload_tensor(&mi50, &gi_name, &stream)?,
+                ffn_gate_inp: upload_tensor(&mi50, &gi_name, &mut stage, &stream)?,
                 ffn_gate_inp_dtype,
-                ffn_gate_exps: upload_tb(&mi50, &format!("blk.{i}.ffn_gate_exps.weight"), &stream)?,
-                ffn_up_exps: upload_tb(&mi50, &format!("blk.{i}.ffn_up_exps.weight"), &stream)?,
-                ffn_down_exps: upload_tb(&mi50, &format!("blk.{i}.ffn_down_exps.weight"), &stream)?,
-                ffn_gate_inp_shexp: upload_tensor(&mi50, &format!("blk.{i}.ffn_gate_inp_shexp.weight"), &stream)?,
-                ffn_gate_shexp: upload_tb(&mi50, &format!("blk.{i}.ffn_gate_shexp.weight"), &stream)?,
-                ffn_up_shexp: upload_tb(&mi50, &format!("blk.{i}.ffn_up_shexp.weight"), &stream)?,
-                ffn_down_shexp: upload_tb(&mi50, &format!("blk.{i}.ffn_down_shexp.weight"), &stream)?,
+                ffn_gate_exps: upload_tb(&mi50, &format!("blk.{i}.ffn_gate_exps.weight"), &mut stage, &stream)?,
+                ffn_up_exps: upload_tb(&mi50, &format!("blk.{i}.ffn_up_exps.weight"), &mut stage, &stream)?,
+                ffn_down_exps: upload_tb(&mi50, &format!("blk.{i}.ffn_down_exps.weight"), &mut stage, &stream)?,
+                ffn_gate_inp_shexp: upload_tensor(&mi50, &format!("blk.{i}.ffn_gate_inp_shexp.weight"), &mut stage, &stream)?,
+                ffn_gate_shexp: upload_tb(&mi50, &format!("blk.{i}.ffn_gate_shexp.weight"), &mut stage, &stream)?,
+                ffn_up_shexp: upload_tb(&mi50, &format!("blk.{i}.ffn_up_shexp.weight"), &mut stage, &stream)?,
+                ffn_down_shexp: upload_tb(&mi50, &format!("blk.{i}.ffn_down_shexp.weight"), &mut stage, &stream)?,
             });
+            if (i + 1) % 10 == 0 {
+                println!("  [load] Layer {}/40 loaded to VRAM...", i + 1);
+            }
         }
 
-        let out_hc_norm = upload_tensor(&mi50, "output_hc_norm.weight", &stream)?;
-        let out_hc_down = upload_tb(&mi50, "output_hc_down.weight", &stream)?;
-        let out_hc_up = upload_tb(&mi50, "output_hc_up.weight", &stream)?;
-        let out_weight = upload_tb(&mi50, "output.weight", &stream)?;
+        let out_hc_norm = upload_tensor(&mi50, "output_hc_norm.weight", &mut stage, &stream)?;
+        let out_hc_down = upload_tb(&mi50, "output_hc_down.weight", &mut stage, &stream)?;
+        let out_hc_up = upload_tb(&mi50, "output_hc_up.weight", &mut stage, &stream)?;
+        let out_weight = upload_tb(&mi50, "output.weight", &mut stage, &stream)?;
+        drop(stage);
+        drop(mi50);
         let d_idx_hist256 = DeviceBuffer::alloc(1024 * 4)?;
         let d_idx_cand_cnt = DeviceBuffer::alloc(4)?;
         d_idx_hist256.zero(&stream)?;
@@ -365,7 +400,7 @@ impl<'a> Qwen4Engine<'a> {
             fn_gdn_conv, fn_gdn_step, fn_qsa_rope, fn_qsa_idx, fn_qsa_attn_split, fn_qsa_attn_reduce,
             fn_gdn_conv_g, fn_qsa_rope_g, fn_qsa_idx_g, fn_qsa_attn_split_g, fn_qsa_attn_reduce_g,
             fn_qsa_idx_prep_g, fn_qsa_idx_score_g, fn_qsa_idx_filter_g, fn_qsa_idx_top_g,
-            d_step_state: DeviceBuffer::alloc(5 * 4)?, graph_exec: None,
+            d_step_state: DeviceBuffer::alloc(9 * 4)?, graph_exec: None,
             d_router_logits: DeviceBuffer::alloc(257 * 4)?,
             d_argmax_val: DeviceBuffer::alloc(60 * 4)?,
             d_argmax_idx: DeviceBuffer::alloc(60 * 4)?,
@@ -374,9 +409,12 @@ impl<'a> Qwen4Engine<'a> {
             fn_q4_k64_lds, fn_gdn_step_q8, fn_qsa_attn_reduce_q8_g,
             fn_router_gemv_f16, fn_router_sel_w64, fn_q4_5row, fn_hc_silu_up_mix_q4,
             fn_moe_gu_q4_all, fn_moe_down_hc_q4,
+            fn_q5_soa, fn_q5_soa_hc_lds, fn_q5_5row, fn_hc_silu_up_mix_q5, fn_moe_gu_q5_all, fn_moe_down_hc_q5,
             h_emb_pinned: PinnedBuffer::alloc(2048 * 4)?,
             h_ple_pinned: PinnedBuffer::alloc(2048 * 4)?,
-            h_state_pinned: PinnedBuffer::alloc(5 * 4)?,
+            h_state_pinned: PinnedBuffer::alloc(9 * 4)?,
+            rope_pos: 0,
+            pos_tyx_history: vec![[0; 3]; max_ctx],
             prefill_ctx: None,
         })
     }
@@ -399,6 +437,15 @@ impl<'a> Qwen4Engine<'a> {
                 &mut pqs_w as *mut _ as *mut c_void, &mut pdm_w as *mut _ as *mut c_void,
                 &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
                 &mut py as *mut _ as *mut c_void, &mut r as *mut _ as *mut c_void, &mut kb as *mut _ as *mut c_void,
+            ])
+        } else if w.dtype == 5 {
+            let (mut pqs_w, mut pqh_w, mut pdm_w, mut pqs, mut pds, mut kb) =
+                (w.qs_ptr, w.qh_ptr, w.scale_ptr, x_qs, x_ds, k / 32);
+            self.fn_q5_soa.launch((gx, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                &mut pqs_w as *mut _ as *mut c_void, &mut pqh_w as *mut _ as *mut c_void,
+                &mut pdm_w as *mut _ as *mut c_void, &mut pqs as *mut _ as *mut c_void,
+                &mut pds as *mut _ as *mut c_void, &mut py as *mut _ as *mut c_void,
+                &mut r as *mut _ as *mut c_void, &mut kb as *mut _ as *mut c_void,
             ])
         } else {
             // Dispatch Q8SoA: piani separati qs[int] e d[half] coalesced.
@@ -431,8 +478,15 @@ impl<'a> Qwen4Engine<'a> {
         ])?;
 
         let mut rows_di: i32 = if has_inject { 260 } else { 256 };
-        let (mut wdi_qs, mut wdi_d, mut praw, mut kb256) = (wdi.qs_ptr, wdi.scale_ptr, self.d_raw_260.ptr, 256i32);
-        if wdi.dtype == 4 {
+        let (mut wdi_qs, mut wdi_qh, mut wdi_d, mut praw, mut kb256) = (wdi.qs_ptr, wdi.qh_ptr, wdi.scale_ptr, self.d_raw_260.ptr, 256i32);
+        if wdi.dtype == 5 {
+            self.fn_q5_5row.launch((52, 1, 1), (320, 1, 1), 0, &self.stream, &mut [
+                &mut wdi_qs as *mut _ as *mut c_void, &mut wdi_qh as *mut _ as *mut c_void,
+                &mut wdi_d as *mut _ as *mut c_void, &mut pxqs as *mut _ as *mut c_void,
+                &mut pxds as *mut _ as *mut c_void, &mut praw as *mut _ as *mut c_void,
+                &mut rows_di as *mut _ as *mut c_void, &mut kb256 as *mut _ as *mut c_void,
+            ])?;
+        } else if wdi.dtype == 4 {
             self.fn_q4_5row.launch((52, 1, 1), (320, 1, 1), 0, &self.stream, &mut [
                 &mut wdi_qs as *mut _ as *mut c_void, &mut wdi_d as *mut _ as *mut c_void,
                 &mut pxqs as *mut _ as *mut c_void, &mut pxds as *mut _ as *mut c_void,
@@ -449,15 +503,25 @@ impl<'a> Qwen4Engine<'a> {
         }
 
         let mut pinj = if has_inject { self.d_inject.ptr } else { std::ptr::null_mut() };
-        let (mut wup_qs, mut wup_d) = (wup.qs_ptr, wup.scale_ptr);
+        let (mut wup_qs, mut wup_qh, mut wup_d) = (wup.qs_ptr, wup.qh_ptr, wup.scale_ptr);
         let (mut pc, mut pqs, mut pds) = (self.d_cur_f32.ptr, self.d_q8_qs.ptr, self.d_q8_ds.ptr);
-        let fn_up = if wup.dtype == 4 { &self.fn_hc_silu_up_mix_q4 } else { &self.fn_hc_silu_up_mix };
-        fn_up.launch((32, 1, 1), (512, 1, 1), 0, &self.stream, &mut [
-            &mut wup_qs as *mut _ as *mut c_void, &mut wup_d as *mut _ as *mut c_void,
-            &mut praw as *mut _ as *mut c_void, &mut pinj as *mut _ as *mut c_void,
-            &mut pxn as *mut _ as *mut c_void, &mut pc as *mut _ as *mut c_void,
-            &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
-        ])?;
+        if wup.dtype == 5 {
+            self.fn_hc_silu_up_mix_q5.launch((32, 1, 1), (512, 1, 1), 0, &self.stream, &mut [
+                &mut wup_qs as *mut _ as *mut c_void, &mut wup_qh as *mut _ as *mut c_void,
+                &mut wup_d as *mut _ as *mut c_void, &mut praw as *mut _ as *mut c_void,
+                &mut pinj as *mut _ as *mut c_void, &mut pxn as *mut _ as *mut c_void,
+                &mut pc as *mut _ as *mut c_void, &mut pqs as *mut _ as *mut c_void,
+                &mut pds as *mut _ as *mut c_void,
+            ])?;
+        } else {
+            let fn_up = if wup.dtype == 4 { &self.fn_hc_silu_up_mix_q4 } else { &self.fn_hc_silu_up_mix };
+            fn_up.launch((32, 1, 1), (512, 1, 1), 0, &self.stream, &mut [
+                &mut wup_qs as *mut _ as *mut c_void, &mut wup_d as *mut _ as *mut c_void,
+                &mut praw as *mut _ as *mut c_void, &mut pinj as *mut _ as *mut c_void,
+                &mut pxn as *mut _ as *mut c_void, &mut pc as *mut _ as *mut c_void,
+                &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+            ])?;
+        }
         Ok(())
     }
 
@@ -477,7 +541,7 @@ impl<'a> Qwen4Engine<'a> {
 
         let e0 = Event::new()?;
         let e1 = Event::new()?;
-        let mut ev_step = |acc: &mut f64, f: &mut dyn FnMut() -> mi50_hal::Result<()>| -> mi50_hal::Result<()> {
+        let ev_step = |acc: &mut f64, f: &mut dyn FnMut() -> mi50_hal::Result<()>| -> mi50_hal::Result<()> {
             e0.record(&self.stream)?;
             f()?;
             e1.record(&self.stream)?;
@@ -685,15 +749,6 @@ impl<'a> Qwen4Engine<'a> {
     }
 
     unsafe fn encode_forward_graph(&self) -> mi50_hal::Result<()> {
-        self.encode_forward_graph_until(usize::MAX, true)
-    }
-
-    pub unsafe fn debug_forward_until_layer(&self, max_il: usize) -> mi50_hal::Result<()> {
-        self.encode_forward_graph_until(max_il, false)?;
-        self.stream.synchronize()
-    }
-
-    unsafe fn encode_forward_graph_until(&self, max_il: usize, with_head: bool) -> mi50_hal::Result<()> {
         let (mut pe, mut pr) = (self.d_emb_2048.ptr, self.d_res_hc.ptr);
         self.fn_embed_init.launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
             &mut pe as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
@@ -755,15 +810,25 @@ impl<'a> Qwen4Engine<'a> {
                         &mut sn as *mut _ as *mut c_void, &mut sm as *mut _ as *mut c_void,
                         &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
                     ])?;
-                    let (mut wqs, mut wdm, mut pinj, mut r2048, mut kb128) = (
-                        ssm.ssm_out.qs_ptr, ssm.ssm_out.scale_ptr, self.d_inject.ptr, 2048i32, 128i32
+                    let (mut wqs, mut wqh, mut wdm, mut pinj, mut r2048, mut kb128) = (
+                        ssm.ssm_out.qs_ptr, ssm.ssm_out.qh_ptr, ssm.ssm_out.scale_ptr, self.d_inject.ptr, 2048i32, 128i32
                     );
-                    self.fn_q4_soa_hc_lds.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
-                        &mut wqs as *mut _ as *mut c_void, &mut wdm as *mut _ as *mut c_void,
-                        &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
-                        &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
-                        &mut r2048 as *mut _ as *mut c_void, &mut kb128 as *mut _ as *mut c_void,
-                    ])?;
+                    if ssm.ssm_out.dtype == 5 {
+                        self.fn_q5_soa_hc_lds.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                            &mut wqs as *mut _ as *mut c_void, &mut wqh as *mut _ as *mut c_void,
+                            &mut wdm as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
+                            &mut psds as *mut _ as *mut c_void, &mut pinj as *mut _ as *mut c_void,
+                            &mut pr as *mut _ as *mut c_void, &mut r2048 as *mut _ as *mut c_void,
+                            &mut kb128 as *mut _ as *mut c_void,
+                        ])?;
+                    } else {
+                        self.fn_q4_soa_hc_lds.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                            &mut wqs as *mut _ as *mut c_void, &mut wdm as *mut _ as *mut c_void,
+                            &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
+                            &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
+                            &mut r2048 as *mut _ as *mut c_void, &mut kb128 as *mut _ as *mut c_void,
+                        ])?;
+                    }
                     ssm_idx += 1;
                 }
                 AttnBlock::Qsa(qsa) => {
@@ -840,15 +905,25 @@ impl<'a> Qwen4Engine<'a> {
                         &mut pgo as *mut _ as *mut c_void, &mut pstate as *mut _ as *mut c_void,
                         &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
                     ])?;
-                    let (mut wqs, mut wdm, mut pinj, mut r2048, mut kb128) = (
-                        qsa.out_proj.qs_ptr, qsa.out_proj.scale_ptr, self.d_inject.ptr, 2048i32, 128i32
+                    let (mut wqs, mut wqh, mut wdm, mut pinj, mut r2048, mut kb128) = (
+                        qsa.out_proj.qs_ptr, qsa.out_proj.qh_ptr, qsa.out_proj.scale_ptr, self.d_inject.ptr, 2048i32, 128i32
                     );
-                    self.fn_q4_soa_hc_lds.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
-                        &mut wqs as *mut _ as *mut c_void, &mut wdm as *mut _ as *mut c_void,
-                        &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
-                        &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
-                        &mut r2048 as *mut _ as *mut c_void, &mut kb128 as *mut _ as *mut c_void,
-                    ])?;
+                    if qsa.out_proj.dtype == 5 {
+                        self.fn_q5_soa_hc_lds.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                            &mut wqs as *mut _ as *mut c_void, &mut wqh as *mut _ as *mut c_void,
+                            &mut wdm as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
+                            &mut psds as *mut _ as *mut c_void, &mut pinj as *mut _ as *mut c_void,
+                            &mut pr as *mut _ as *mut c_void, &mut r2048 as *mut _ as *mut c_void,
+                            &mut kb128 as *mut _ as *mut c_void,
+                        ])?;
+                    } else {
+                        self.fn_q4_soa_hc_lds.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                            &mut wqs as *mut _ as *mut c_void, &mut wdm as *mut _ as *mut c_void,
+                            &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
+                            &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
+                            &mut r2048 as *mut _ as *mut c_void, &mut kb128 as *mut _ as *mut c_void,
+                        ])?;
+                    }
                     qsa_idx += 1;
                 }
             }
@@ -868,35 +943,54 @@ impl<'a> Qwen4Engine<'a> {
             let (mut pmid_f32, mut pmid_qs, mut pmid_ds, mut nb288) = (
                 self.d_moe_mid_f32.ptr, self.d_moe_mid_qs.ptr, self.d_moe_mid_ds.ptr, 288i32
             );
-            let (mut wg_qs, mut wg_dm) = (layer.ffn_gate_exps.qs_ptr, layer.ffn_gate_exps.scale_ptr);
-            let (mut wu_qs, mut wu_dm) = (layer.ffn_up_exps.qs_ptr, layer.ffn_up_exps.scale_ptr);
-            let (mut wd_qs, mut wd_dm) = (layer.ffn_down_exps.qs_ptr, layer.ffn_down_exps.scale_ptr);
-            let (mut wgsh_qs, mut wgsh_d) = (layer.ffn_gate_shexp.qs_ptr, layer.ffn_gate_shexp.scale_ptr);
-            let (mut wush_qs, mut wush_d) = (layer.ffn_up_shexp.qs_ptr, layer.ffn_up_shexp.scale_ptr);
-            let (mut wdsh_qs, mut wdsh_d) = (layer.ffn_down_shexp.qs_ptr, layer.ffn_down_shexp.scale_ptr);
+            let (mut wg_qs, mut wg_qh, mut wg_dm) = (layer.ffn_gate_exps.qs_ptr, layer.ffn_gate_exps.qh_ptr, layer.ffn_gate_exps.scale_ptr);
+            let (mut wu_qs, mut wu_qh, mut wu_dm) = (layer.ffn_up_exps.qs_ptr, layer.ffn_up_exps.qh_ptr, layer.ffn_up_exps.scale_ptr);
+            let (mut wd_qs, mut wd_qh, mut wd_dm) = (layer.ffn_down_exps.qs_ptr, layer.ffn_down_exps.qh_ptr, layer.ffn_down_exps.scale_ptr);
+            let (mut wgsh_qs, mut wgsh_qh, mut wgsh_d) = (layer.ffn_gate_shexp.qs_ptr, layer.ffn_gate_shexp.qh_ptr, layer.ffn_gate_shexp.scale_ptr);
+            let (mut wush_qs, mut wush_qh, mut wush_d) = (layer.ffn_up_shexp.qs_ptr, layer.ffn_up_shexp.qh_ptr, layer.ffn_up_shexp.scale_ptr);
+            let (mut wdsh_qs, mut wdsh_qh, mut wdsh_d) = (layer.ffn_down_shexp.qs_ptr, layer.ffn_down_shexp.qh_ptr, layer.ffn_down_shexp.scale_ptr);
             let _ = (&mut pmid_f32, &mut nb288);
-            let fn_gu = if layer.ffn_gate_shexp.dtype == 4 { &self.fn_moe_gu_q4_all } else { &self.fn_moe_gu_q8 };
-            fn_gu.launch((16, 9, 1), (256, 1, 1), 0, &self.stream, &mut [
-                &mut wg_qs as *mut _ as *mut c_void, &mut wg_dm as *mut _ as *mut c_void,
-                &mut wu_qs as *mut _ as *mut c_void, &mut wu_dm as *mut _ as *mut c_void,
-                &mut wgsh_qs as *mut _ as *mut c_void, &mut wgsh_d as *mut _ as *mut c_void,
-                &mut wush_qs as *mut _ as *mut c_void, &mut wush_d as *mut _ as *mut c_void,
-                &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
-                &mut peids as *mut _ as *mut c_void, &mut pmid_qs as *mut _ as *mut c_void,
-                &mut pmid_ds as *mut _ as *mut c_void,
-            ])?;
-            let fn_dn = if layer.ffn_down_shexp.dtype == 4 { &self.fn_moe_down_hc_q4 } else { &self.fn_moe_down_hc };
-            fn_dn.launch((128, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
-                &mut wd_qs as *mut _ as *mut c_void, &mut wd_dm as *mut _ as *mut c_void,
-                &mut wdsh_qs as *mut _ as *mut c_void, &mut wdsh_d as *mut _ as *mut c_void,
-                &mut pmid_qs as *mut _ as *mut c_void, &mut pmid_ds as *mut _ as *mut c_void,
-                &mut peids as *mut _ as *mut c_void, &mut pew as *mut _ as *mut c_void,
-                &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
-            ])?;
-            if il >= max_il { break; }
+            if layer.ffn_gate_shexp.dtype == 5 {
+                self.fn_moe_gu_q5_all.launch((16, 9, 1), (256, 1, 1), 0, &self.stream, &mut [
+                    &mut wg_qs as *mut _ as *mut c_void, &mut wg_qh as *mut _ as *mut c_void, &mut wg_dm as *mut _ as *mut c_void,
+                    &mut wu_qs as *mut _ as *mut c_void, &mut wu_qh as *mut _ as *mut c_void, &mut wu_dm as *mut _ as *mut c_void,
+                    &mut wgsh_qs as *mut _ as *mut c_void, &mut wgsh_qh as *mut _ as *mut c_void, &mut wgsh_d as *mut _ as *mut c_void,
+                    &mut wush_qs as *mut _ as *mut c_void, &mut wush_qh as *mut _ as *mut c_void, &mut wush_d as *mut _ as *mut c_void,
+                    &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+                    &mut peids as *mut _ as *mut c_void, &mut pmid_qs as *mut _ as *mut c_void,
+                    &mut pmid_ds as *mut _ as *mut c_void,
+                ])?;
+            } else {
+                let fn_gu = if layer.ffn_gate_shexp.dtype == 4 { &self.fn_moe_gu_q4_all } else { &self.fn_moe_gu_q8 };
+                fn_gu.launch((16, 9, 1), (256, 1, 1), 0, &self.stream, &mut [
+                    &mut wg_qs as *mut _ as *mut c_void, &mut wg_dm as *mut _ as *mut c_void,
+                    &mut wu_qs as *mut _ as *mut c_void, &mut wu_dm as *mut _ as *mut c_void,
+                    &mut wgsh_qs as *mut _ as *mut c_void, &mut wgsh_d as *mut _ as *mut c_void,
+                    &mut wush_qs as *mut _ as *mut c_void, &mut wush_d as *mut _ as *mut c_void,
+                    &mut pqs as *mut _ as *mut c_void, &mut pds as *mut _ as *mut c_void,
+                    &mut peids as *mut _ as *mut c_void, &mut pmid_qs as *mut _ as *mut c_void,
+                    &mut pmid_ds as *mut _ as *mut c_void,
+                ])?;
+            }
+            if layer.ffn_down_shexp.dtype == 5 {
+                self.fn_moe_down_hc_q5.launch((128, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                    &mut wd_qs as *mut _ as *mut c_void, &mut wd_qh as *mut _ as *mut c_void, &mut wd_dm as *mut _ as *mut c_void,
+                    &mut wdsh_qs as *mut _ as *mut c_void, &mut wdsh_qh as *mut _ as *mut c_void, &mut wdsh_d as *mut _ as *mut c_void,
+                    &mut pmid_qs as *mut _ as *mut c_void, &mut pmid_ds as *mut _ as *mut c_void,
+                    &mut peids as *mut _ as *mut c_void, &mut pew as *mut _ as *mut c_void,
+                    &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
+                ])?;
+            } else {
+                let fn_dn = if layer.ffn_down_shexp.dtype == 4 { &self.fn_moe_down_hc_q4 } else { &self.fn_moe_down_hc };
+                fn_dn.launch((128, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                    &mut wd_qs as *mut _ as *mut c_void, &mut wd_dm as *mut _ as *mut c_void,
+                    &mut wdsh_qs as *mut _ as *mut c_void, &mut wdsh_d as *mut _ as *mut c_void,
+                    &mut pmid_qs as *mut _ as *mut c_void, &mut pmid_ds as *mut _ as *mut c_void,
+                    &mut peids as *mut _ as *mut c_void, &mut pew as *mut _ as *mut c_void,
+                    &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
+                ])?;
+            }
         }
-
-        if !with_head { return Ok(()); }
 
         self.run_hc_mix(self.out_hc_norm.ptr, &self.out_hc_down, &self.out_hc_up, false)?;
         let (pc, pqs, pds, plog) = (self.d_cur_f32.ptr, self.d_q8_qs.ptr, self.d_q8_ds.ptr, self.d_logits.ptr);
@@ -927,12 +1021,17 @@ impl<'a> Qwen4Engine<'a> {
         self.d_idx_cand_cnt.zero(&self.stream)?;
         self.prev1 = None;
         self.prev2 = None;
+        self.rope_pos = 0;
+        self.pos_tyx_history.fill([0; 3]);
         self.stream.synchronize()?;
         Ok(())
     }
 
     pub fn forward_token(&mut self, token: i32, pos: i32) -> Result<i32, Box<dyn std::error::Error>> {
         assert!(pos >= 0 && (pos as usize) < self.max_ctx, "pos {} out of bounds for max_ctx {}", pos, self.max_ctx);
+        if pos == 0 {
+            self.rope_pos = 0;
+        }
         // Fase A1.2: scrittura diretta su PinnedBuffer host per vero DMA asincrono senza staging sincrono ROCm!
         {
             let emb_slice = self.h_emb_pinned.as_slice_mut::<f32>(2048);
@@ -959,8 +1058,11 @@ impl<'a> Qwen4Engine<'a> {
                 2044 + ((pos + 1) & 3)
             };
             let n_split = ((n_sel + 31) / 32).clamp(1, 32);
-            let st_slice = self.h_state_pinned.as_slice_mut::<i32>(5);
-            st_slice.copy_from_slice(&[pos, pos % 3, pos % 9, n_sel, n_split]);
+            let rp = self.rope_pos;
+            self.pos_tyx_history[pos as usize] = [rp, rp, rp];
+            let blk0_tyx = self.pos_tyx_history[(pos & !3) as usize];
+            let st_slice = self.h_state_pinned.as_slice_mut::<i32>(9);
+            st_slice.copy_from_slice(&[pos, pos % 3, pos % 9, n_sel, n_split, rp, blk0_tyx[0], blk0_tyx[1], blk0_tyx[2]]);
             self.d_step_state.copy_from_host(st_slice, &self.stream)?;
         }
 
@@ -971,11 +1073,20 @@ impl<'a> Qwen4Engine<'a> {
         }
         self.graph_exec.as_ref().unwrap().launch(&self.stream)?;
         self.stream.synchronize()?;
+        self.rope_pos += 1;
         Ok(self.d_sample_out.as_slice_mut::<i32>(1)[0])
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[i32], start_pos: i32) -> Result<i32, Box<dyn std::error::Error>> {
         crate::prefill::prefill_tokens_impl(self, tokens, start_pos)
+    }
+
+    pub fn prefill_segments(
+        &mut self,
+        segments: &[crate::prefill::PromptSegment],
+        start_pos: i32,
+    ) -> Result<i32, Box<dyn std::error::Error>> {
+        crate::prefill::prefill_segments_impl(self, segments, start_pos)
     }
 
     pub fn save_context_snapshot(&self, path: &Path, n_tokens: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -985,6 +1096,13 @@ impl<'a> Qwen4Engine<'a> {
     pub fn load_context_snapshot(&mut self, path: &Path) -> Result<usize, Box<dyn std::error::Error>> {
         crate::prefill::load_context_snapshot_impl(self, path)
     }
-}
 
+    pub fn save_snapshot_mem(&self, n_tokens: usize) -> Result<crate::prefill::ContextSnapshotMem, Box<dyn std::error::Error>> {
+        crate::prefill::save_snapshot_mem_impl(self, n_tokens)
+    }
+
+    pub fn load_snapshot_mem(&mut self, snap: &crate::prefill::ContextSnapshotMem) -> Result<usize, Box<dyn std::error::Error>> {
+        crate::prefill::load_snapshot_mem_impl(self, snap)
+    }
+}
 

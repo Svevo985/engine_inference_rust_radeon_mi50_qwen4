@@ -325,15 +325,6 @@ impl VerifyM2 {
     }
 
     unsafe fn encode_graph_m2(&self, engine: &Qwen4Engine) -> mi50_hal::Result<()> {
-        self.encode_graph_m2_until(engine, usize::MAX, true)
-    }
-
-    pub unsafe fn debug_m2_until_layer(&self, engine: &Qwen4Engine, max_il: usize) -> mi50_hal::Result<()> {
-        self.encode_graph_m2_until(engine, max_il, false)?;
-        engine.stream.synchronize()
-    }
-
-    unsafe fn encode_graph_m2_until(&self, engine: &Qwen4Engine, max_il: usize, with_head: bool) -> mi50_hal::Result<()> {
         let (mut pe, mut pr, mut pstate) = (self.d_emb_2.ptr, self.d_res_hc_2.ptr, self.d_state_m2.ptr);
         self.fn_embed_m2.launch((2, 1, 1), (256, 1, 1), 0, &engine.stream, &mut [
             &mut pe as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
@@ -609,10 +600,7 @@ impl VerifyM2 {
                 &mut puw1 as *mut _ as *mut c_void, &mut pew as *mut _ as *mut c_void,
                 &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
             ])?;
-            if il >= max_il { break; }
         }
-
-        if !with_head { return Ok(()); }
 
         // Output Head M=2 + Argmax M=2
         self.run_hc_mix_m2(engine, engine.out_hc_norm.ptr, &engine.out_hc_down, &engine.out_hc_up, false)?;

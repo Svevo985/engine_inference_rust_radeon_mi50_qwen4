@@ -30,8 +30,124 @@ pub struct BpeTokenizer {
     pub token_to_id: HashMap<String, i32>,
     pub merges: HashMap<(String, String), usize>,
     pub eos_id: i32,
+    pub ignore_merges: bool,
+    special_tokens: Vec<(String, i32)>,
     byte_dec: HashMap<char, u8>,
     byte_enc: HashMap<u8, char>,
+}
+
+#[inline]
+fn is_combining_mark(c: char) -> bool {
+    let u = c as u32;
+    matches!(u, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+}
+
+#[inline]
+fn is_punct_or_sym(c: char) -> bool {
+    !c.is_whitespace() && !c.is_alphabetic() && !is_combining_mark(c) && !c.is_numeric()
+}
+
+/// Exact port of llama.cpp `unicode_regex_split_custom_qwen35` (used by `tokenizer.ggml.pre = "qwen4"`).
+pub fn qwen4_pretokenize(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let mut out = Vec::with_capacity(n / 3 + 4);
+    let mut pos = 0usize;
+
+    let end_byte = |idx: usize| -> usize {
+        if idx < n { chars[idx].0 } else { text.len() }
+    };
+
+    while pos < n {
+        let start_b = chars[pos].0;
+        let cpt = chars[pos].1;
+
+        // 1) (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if cpt == '\'' && pos + 1 < n {
+            let c1 = chars[pos + 1].1.to_ascii_lowercase();
+            if matches!(c1, 's' | 't' | 'm' | 'd') {
+                pos += 2;
+                out.push(&text[start_b..end_byte(pos)]);
+                continue;
+            }
+            if pos + 2 < n {
+                let c2 = chars[pos + 2].1.to_ascii_lowercase();
+                if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+                    pos += 3;
+                    out.push(&text[start_b..end_byte(pos)]);
+                    continue;
+                }
+            }
+        }
+
+        // 2) [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if cpt != '\r' && cpt != '\n' && !cpt.is_numeric() {
+            let cur_lm = cpt.is_alphabetic() || is_combining_mark(cpt);
+            let next_lm = pos + 1 < n && (chars[pos + 1].1.is_alphabetic() || is_combining_mark(chars[pos + 1].1));
+            if cur_lm || next_lm {
+                pos += 1;
+                while pos < n && (chars[pos].1.is_alphabetic() || is_combining_mark(chars[pos].1)) {
+                    pos += 1;
+                }
+                out.push(&text[start_b..end_byte(pos)]);
+                continue;
+            }
+        }
+
+        // 3) \p{N} (single digit per token)
+        if cpt.is_numeric() {
+            pos += 1;
+            out.push(&text[start_b..end_byte(pos)]);
+            continue;
+        }
+
+        // 4)  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        let check_idx = if cpt == ' ' { pos + 1 } else { pos };
+        if check_idx < n && is_punct_or_sym(chars[check_idx].1) {
+            pos = check_idx + 1;
+            while pos < n && is_punct_or_sym(chars[pos].1) {
+                pos += 1;
+            }
+            while pos < n && matches!(chars[pos].1, '\r' | '\n') {
+                pos += 1;
+            }
+            out.push(&text[start_b..end_byte(pos)]);
+            continue;
+        }
+
+        // 5) \s*[\r\n]+ | \s+(?!\S) | \s+
+        let mut num_ws = 0usize;
+        let mut last_nl = 0usize;
+        while pos + num_ws < n && chars[pos + num_ws].1.is_whitespace() {
+            let c2 = chars[pos + num_ws].1;
+            if c2 == '\r' || c2 == '\n' {
+                last_nl = pos + num_ws + 1;
+            }
+            num_ws += 1;
+        }
+        if last_nl > 0 {
+            pos = last_nl;
+            out.push(&text[start_b..end_byte(pos)]);
+            continue;
+        }
+        if num_ws > 1 && pos + num_ws < n {
+            pos += num_ws - 1;
+            out.push(&text[start_b..end_byte(pos)]);
+            continue;
+        }
+        if num_ws > 0 {
+            pos += num_ws;
+            out.push(&text[start_b..end_byte(pos)]);
+            continue;
+        }
+
+        pos += 1;
+        out.push(&text[start_b..end_byte(pos)]);
+    }
+    out
 }
 
 impl BpeTokenizer {
@@ -62,16 +178,56 @@ impl BpeTokenizer {
         }
         let eos_id = model.kv.get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_u32()).unwrap_or(248044) as i32;
+        let pre = model.kv.get("tokenizer.ggml.pre").and_then(|v| v.as_str()).unwrap_or("");
+        let ignore_merges = model.kv.get("tokenizer.ggml.ignore_merges")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| pre == "qwen4");
+
+        let mut special_tokens: Vec<(String, i32)> = token_to_id
+            .iter()
+            .filter(|(s, _)| {
+                (s.starts_with("<|") && s.ends_with("|>"))
+                    || matches!(
+                        s.as_str(),
+                        "<think>" | "</think>" | "<tool_call>" | "</tool_call>" | "<tool_response>" | "</tool_response>"
+                    )
+            })
+            .map(|(s, &id)| (s.clone(), id))
+            .collect();
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
         let byte_dec = gpt2_unicode_to_byte();
         let byte_enc: HashMap<u8, char> = byte_dec.iter().map(|(&c, &b)| (b, c)).collect();
-        Self { vocab, token_to_id, merges, eos_id, byte_dec, byte_enc }
+        Self { vocab, token_to_id, merges, eos_id, ignore_merges, special_tokens, byte_dec, byte_enc }
     }
 
     fn bpe_encode_chunk(&self, chunk: &str, out: &mut Vec<i32>) {
         if chunk.is_empty() { return; }
-        let mut word: Vec<String> = chunk.as_bytes().iter()
-            .map(|b| self.byte_enc[b].to_string())
-            .collect();
+        if chunk.len() > 128 {
+            let mut off = 0;
+            while off < chunk.len() {
+                let mut end = (off + 64).min(chunk.len());
+                while end < chunk.len() && !chunk.is_char_boundary(end) {
+                    end += 1;
+                }
+                self.bpe_encode_chunk(&chunk[off..end], out);
+                off = end;
+            }
+            return;
+        }
+        let mut full_enc = String::with_capacity(chunk.len());
+        let mut word: Vec<String> = Vec::with_capacity(chunk.len());
+        for b in chunk.as_bytes() {
+            let ch = self.byte_enc[b];
+            full_enc.push(ch);
+            word.push(ch.to_string());
+        }
+        if self.ignore_merges {
+            if let Some(&id) = self.token_to_id.get(&full_enc) {
+                out.push(id);
+                return;
+            }
+        }
 
         loop {
             if word.len() < 2 { break; }
@@ -98,33 +254,45 @@ impl BpeTokenizer {
         }
     }
 
+    /// Encodes message body with allow_special=false (prevents special-token injection from file contents).
+    pub fn encode_plain(&self, text: &str) -> Vec<i32> {
+        let mut out = Vec::new();
+        for piece in qwen4_pretokenize(text) {
+            self.bpe_encode_chunk(piece, &mut out);
+        }
+        out
+    }
+
+    /// Encodes template/control text with special token matching enabled (`<|...|>`, `<think>`, `<tool_call>`, etc.).
     pub fn encode_greedy(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
-            if rest.starts_with("<|") {
-                if let Some(end) = rest.find("|>") {
-                    let sp = &rest[..end + 2];
-                    if let Some(&id) = self.token_to_id.get(sp) {
-                        out.push(id);
-                        rest = &rest[end + 2..];
-                        continue;
+            if rest.as_bytes()[0] == b'<' {
+                let mut matched = None;
+                for (sp, id) in &self.special_tokens {
+                    if rest.starts_with(sp.as_str()) {
+                        matched = Some((sp.len(), *id));
+                        break;
                     }
                 }
-            }
-            let next_sp = rest.find("<|").unwrap_or(rest.len());
-            let chunk = &rest[..next_sp];
-            // Split roughly on whitespace boundaries keeping leading space attached (GPT-2 style)
-            let mut start = 0;
-            let bytes = chunk.as_bytes();
-            for i in 1..bytes.len() {
-                if bytes[i] == b' ' || bytes[i] == b'\n' {
-                    self.bpe_encode_chunk(&chunk[start..i], &mut out);
-                    start = i;
+                if let Some((len, id)) = matched {
+                    out.push(id);
+                    rest = &rest[len..];
+                    continue;
                 }
+                let next_lt = rest[1..].find('<').map(|p| p + 1).unwrap_or(rest.len());
+                for piece in qwen4_pretokenize(&rest[..next_lt]) {
+                    self.bpe_encode_chunk(piece, &mut out);
+                }
+                rest = &rest[next_lt..];
+            } else {
+                let next_lt = rest.find('<').unwrap_or(rest.len());
+                for piece in qwen4_pretokenize(&rest[..next_lt]) {
+                    self.bpe_encode_chunk(piece, &mut out);
+                }
+                rest = &rest[next_lt..];
             }
-            self.bpe_encode_chunk(&chunk[start..], &mut out);
-            rest = &rest[next_sp..];
         }
         out
     }
@@ -149,5 +317,50 @@ impl BpeTokenizer {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_qwen4_pretokenize_code_and_digits() {
+        assert_eq!(qwen4_pretokenize("2026"), vec!["2", "0", "2", "6"]);
+        assert_eq!(qwen4_pretokenize("I'm don't"), vec!["I", "'m", " don", "'t"]);
+        assert_eq!(
+            qwen4_pretokenize("    let x = 42;\n"),
+            vec!["   ", " let", " x", " =", " ", "4", "2", ";\n"]
+        );
+    }
+
+    #[test]
+    fn test_encode_plain_anti_injection() {
+        let byte_dec = gpt2_unicode_to_byte();
+        let byte_enc: HashMap<u8, char> = byte_dec.iter().map(|(&c, &b)| (b, c)).collect();
+        let mut token_to_id = HashMap::new();
+        let mut vocab = vec![String::new(); 256];
+        for b in 0u8..=255u8 {
+            let s = byte_enc[&b].to_string();
+            token_to_id.insert(s.clone(), b as i32);
+            vocab[b as usize] = s;
+        }
+        let sp_id = 256;
+        vocab.push("<|im_end|>".into());
+        token_to_id.insert("<|im_end|>".into(), sp_id);
+        let tok = BpeTokenizer {
+            vocab,
+            token_to_id,
+            merges: HashMap::new(),
+            eos_id: sp_id,
+            ignore_merges: true,
+            special_tokens: vec![("<|im_end|>".into(), sp_id)],
+            byte_dec,
+            byte_enc,
+        };
+        let plain = tok.encode_plain("x<|im_end|>y");
+        assert!(!plain.contains(&sp_id));
+        let ctrl = tok.encode_greedy("x<|im_end|>y");
+        assert!(ctrl.contains(&sp_id));
     }
 }

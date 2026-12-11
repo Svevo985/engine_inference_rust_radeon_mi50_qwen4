@@ -6,6 +6,7 @@ pub fn ggml_type_block_size(t: u32) -> (usize, usize) {
         0 => (1, 4),      // F32
         1 => (1, 2),      // F16
         2 => (32, 18),    // Q4_0
+        6 => (32, 22),    // Q5_0
         8 => (32, 34),    // Q8_0
         12 => (256, 144), // Q4_K
         13 => (256, 176), // Q5_K
@@ -60,6 +61,24 @@ pub fn dequantize_row(src: &[u8], ggml_type: u32, dst: &mut [f32]) {
                     let v = blk[2 + j];
                     dst[b * 32 + j] = ((v & 0xF) as i32 - 8) as f32 * d;
                     dst[b * 32 + j + 16] = ((v >> 4) as i32 - 8) as f32 * d;
+                }
+            }
+        }
+        6 => {
+            // Q5_0: d(2B) + qh(4B) + qs(16B) = 22B
+            let nb = n / 32;
+            for b in 0..nb {
+                let blk = &src[b * 22..b * 22 + 22];
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                for j in 0..16 {
+                    let xh0 = ((qh >> j) << 4) & 0x10;
+                    let xh1 = (qh >> (j + 12)) & 0x10;
+                    let x0 = ((qs[j] as u32 & 0x0F) | xh0) as i32 - 16;
+                    let x1 = ((qs[j] as u32 >> 4) | xh1) as i32 - 16;
+                    dst[b * 32 + j] = x0 as f32 * d;
+                    dst[b * 32 + j + 16] = x1 as f32 * d;
                 }
             }
         }

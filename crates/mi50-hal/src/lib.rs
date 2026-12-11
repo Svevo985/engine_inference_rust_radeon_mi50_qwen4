@@ -32,6 +32,7 @@ fn check(code: i32) -> Result<()> {
 extern "C" {
     fn hipInit(flags: u32) -> i32;
     fn hipSetDevice(device_id: i32) -> i32;
+    fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     fn hipMalloc(ptr: *mut HipDeviceptr, size: usize) -> i32;
     fn hipFree(ptr: HipDeviceptr) -> i32;
     fn hipMemsetAsync(dst: HipDeviceptr, value: i32, size_bytes: usize, stream: HipStream) -> i32;
@@ -76,6 +77,13 @@ pub fn init(device_id: i32) -> Result<()> {
     Ok(())
 }
 
+pub fn mem_info() -> Result<(usize, usize)> {
+    let mut free = 0usize;
+    let mut total = 0usize;
+    unsafe { check(hipMemGetInfo(&mut free, &mut total))?; }
+    Ok((free, total))
+}
+
 pub struct DeviceBuffer {
     pub ptr: HipDeviceptr,
     pub size: usize,
@@ -108,6 +116,18 @@ impl DeviceBuffer {
         assert!(bytes <= self.size);
         unsafe {
             check(hipMemcpyHtoDAsync(self.ptr, data.as_ptr() as *const c_void, bytes, stream.raw))
+        }
+    }
+
+    pub fn copy_from_host_at(&self, data: &[u8], dst_offset: usize, stream: &Stream) -> Result<()> {
+        assert!(dst_offset + data.len() <= self.size);
+        unsafe {
+            check(hipMemcpyHtoDAsync(
+                self.ptr.add(dst_offset),
+                data.as_ptr() as *const c_void,
+                data.len(),
+                stream.raw,
+            ))
         }
     }
 
@@ -310,3 +330,30 @@ pub const VERIFY_M3_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ver
 pub const VERIFY_M2_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/verify_m2.hsaco"));
 
 pub const PREFILL_TILED_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill_tiled.hsaco"));
+
+pub const VISION_VIT_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vision_vit.hsaco"));
+
+extern "C" {
+    fn mi50_stbi_load_from_memory(buf: *const u8, len: i32, x: *mut i32, y: *mut i32) -> *mut u8;
+    fn mi50_stbi_image_free(ptr: *mut u8);
+}
+
+/// Decodifica PNG/JPEG/BMP/TGA/GIF da memoria in RGB8 interleavato (`H * W * 3` byte).
+pub fn decode_image_rgb(bytes: &[u8]) -> std::result::Result<(Vec<u8>, u32, u32), String> {
+    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
+        return Err("Empty or oversized image buffer".into());
+    }
+    let mut w: i32 = 0;
+    let mut h: i32 = 0;
+    let ptr = unsafe { mi50_stbi_load_from_memory(bytes.as_ptr(), bytes.len() as i32, &mut w, &mut h) };
+    if ptr.is_null() || w <= 0 || h <= 0 {
+        if !ptr.is_null() {
+            unsafe { mi50_stbi_image_free(ptr); }
+        }
+        return Err("stb_image decode failed (unsupported or corrupt image)".into());
+    }
+    let len = (w as usize) * (h as usize) * 3;
+    let out = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    unsafe { mi50_stbi_image_free(ptr); }
+    Ok((out, w as u32, h as u32))
+}

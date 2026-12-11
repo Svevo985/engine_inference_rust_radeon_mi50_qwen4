@@ -1905,3 +1905,345 @@ void moe_down_sdot4_hc_q4(
     }
 }
 
+// ============================================================================
+// Q5_MI50_SOA (dtype = 5): 16B qs_lo + 4B qh_mask + 4B dm [d:f16, m:f16]
+// ============================================================================
+__device__ __forceinline__ int q5_sdot4_regs(
+    uint4 wq, unsigned int qh,
+    int x0, int x1, int x2, int x3, int x4, int x5, int x6, int x7
+) {
+    int dot = 0;
+    unsigned int h0 = (((qh      ) & 0xFu) * 0x02040810u) & 0x10101010u;
+    unsigned int h4 = (((qh >> 16) & 0xFu) * 0x02040810u) & 0x10101010u;
+    unsigned int h1 = (((qh >>  4) & 0xFu) * 0x02040810u) & 0x10101010u;
+    unsigned int h5 = (((qh >> 20) & 0xFu) * 0x02040810u) & 0x10101010u;
+    unsigned int h2 = (((qh >>  8) & 0xFu) * 0x02040810u) & 0x10101010u;
+    unsigned int h6 = (((qh >> 24) & 0xFu) * 0x02040810u) & 0x10101010u;
+    unsigned int h3 = (((qh >> 12) & 0xFu) * 0x02040810u) & 0x10101010u;
+    unsigned int h7 = (((qh >> 28) & 0xFu) * 0x02040810u) & 0x10101010u;
+    dot = __builtin_amdgcn_sdot4((int)((wq.x & 0x0F0F0F0Fu) | h0),        x0, dot, false);
+    dot = __builtin_amdgcn_sdot4((int)(((wq.x >> 4) & 0x0F0F0F0Fu) | h4), x4, dot, false);
+    dot = __builtin_amdgcn_sdot4((int)((wq.y & 0x0F0F0F0Fu) | h1),        x1, dot, false);
+    dot = __builtin_amdgcn_sdot4((int)(((wq.y >> 4) & 0x0F0F0F0Fu) | h5), x5, dot, false);
+    dot = __builtin_amdgcn_sdot4((int)((wq.z & 0x0F0F0F0Fu) | h2),        x2, dot, false);
+    dot = __builtin_amdgcn_sdot4((int)(((wq.z >> 4) & 0x0F0F0F0Fu) | h6), x6, dot, false);
+    dot = __builtin_amdgcn_sdot4((int)((wq.w & 0x0F0F0F0Fu) | h3),        x3, dot, false);
+    dot = __builtin_amdgcn_sdot4((int)(((wq.w >> 4) & 0x0F0F0F0Fu) | h7), x7, dot, false);
+    return dot;
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void q5_soa_gemv_sdot4(
+    const uint4*        __restrict__ w_qs,
+    const unsigned int* __restrict__ w_qh,
+    const half2*        __restrict__ w_dm,
+    const int*          __restrict__ x_qs,
+    const half2*        __restrict__ x_ds,
+    float*              __restrict__ y,
+    int rows,
+    int k_blocks
+) {
+    int wave_id = threadIdx.x >> 6;
+    int lane_id = threadIdx.x & 63;
+    int row = (blockIdx.x << 2) + wave_id;
+    if (row >= rows) return;
+
+    size_t row_off = (size_t)row * (size_t)k_blocks;
+    const uint4* rq = w_qs + row_off;
+    const unsigned int* rh = w_qh + row_off;
+    const half2* rd = w_dm + row_off;
+    float acc = 0.0f;
+
+    for (int b = lane_id; b < k_blocks; b += 64) {
+        uint4 wq = rq[b];
+        unsigned int qh = rh[b];
+        float2 wf = __half22float2(rd[b]);
+        float2 xf = __half22float2(x_ds[b]);
+        const int* xp = x_qs + (b << 3);
+        int dot = q5_sdot4_regs(wq, qh, xp[0], xp[1], xp[2], xp[3], xp[4], xp[5], xp[6], xp[7]);
+        acc += wf.x * xf.x * (float)dot + wf.y * xf.y;
+    }
+
+    float sum = wave64_sum_dpp(acc);
+    if (lane_id == 0) y[row] = sum;
+}
+
+extern "C" __global__ __launch_bounds__(320, 3)
+void q5_soa_gemv_5row(
+    const uint4*        __restrict__ w_qs,
+    const unsigned int* __restrict__ w_qh,
+    const half2*        __restrict__ w_dm,
+    const int*          __restrict__ x_qs,
+    const half2*        __restrict__ x_ds,
+    float*              __restrict__ y,
+    int rows,
+    int k_blocks
+) {
+    int wave_id = threadIdx.x >> 6;
+    int lane_id = threadIdx.x & 63;
+    int row = blockIdx.x * 5 + wave_id;
+    if (row >= rows) return;
+
+    size_t row_off = (size_t)row * (size_t)k_blocks;
+    const uint4* rq = w_qs + row_off;
+    const unsigned int* rh = w_qh + row_off;
+    const half2* rd = w_dm + row_off;
+    float acc = 0.0f;
+
+    for (int b = lane_id; b < k_blocks; b += 64) {
+        uint4 wq = rq[b];
+        unsigned int qh = rh[b];
+        float2 wf = __half22float2(rd[b]);
+        float2 xf = __half22float2(x_ds[b]);
+        const int* xp = x_qs + (b << 3);
+        int dot = q5_sdot4_regs(wq, qh, xp[0], xp[1], xp[2], xp[3], xp[4], xp[5], xp[6], xp[7]);
+        acc += wf.x * xf.x * (float)dot + wf.y * xf.y;
+    }
+
+    float sum = wave64_sum_dpp(acc);
+    if (lane_id == 0) y[row] = sum;
+}
+
+extern "C" __global__ __launch_bounds__(512, 2)
+void hc_fused_silu_up_mix_q5(
+    const uint4*        __restrict__ w_up_qs,
+    const unsigned int* __restrict__ w_up_qh,
+    const half2*        __restrict__ w_up_dm,
+    const float*        __restrict__ raw_260,
+    float*              __restrict__ out_inject,
+    const float*        __restrict__ xn,
+    float*              __restrict__ out_f32,
+    int*                __restrict__ out_qs,
+    half2*              __restrict__ out_ds
+) {
+    __shared__ int   s_x_qs[64];
+    __shared__ half2 s_x_ds[8];
+    __shared__ float s_terms[256];
+
+    int tid = threadIdx.x;
+    if (tid < 256) {
+        if (blockIdx.x == 0 && tid < 4 && out_inject != nullptr) {
+            out_inject[tid] = 0.25f * raw_260[256 + tid];
+        }
+        float v_raw = fast_silu(0.25f * raw_260[tid]);
+        int blk_id = tid >> 5;
+        quantize_q8_32lanes(v_raw, tid & 31, s_x_qs + blk_id * 8, s_x_ds + blk_id);
+    }
+    __syncthreads();
+
+    int wave_id = tid >> 6;
+    int lane    = tid & 63;
+    int row_sub = lane >> 3;
+    int ksub    = lane & 7;
+    int i_base  = blockIdx.x << 6;
+
+    float2 xf = __half22float2(s_x_ds[ksub]);
+    const int* xp = s_x_qs + (ksub << 3);
+    int x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+    int x4 = xp[4], x5 = xp[5], x6 = xp[6], x7 = xp[7];
+
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        int local_row = (it << 6) + (wave_id << 3) + row_sub;
+        int row = (blockIdx.x << 8) + local_row;
+        size_t off = (size_t)row * 8 + ksub;
+        uint4 wq = w_up_qs[off];
+        unsigned int qh = w_up_qh[off];
+        float2 wf = __half22float2(w_up_dm[off]);
+        int dot = q5_sdot4_regs(wq, qh, x0, x1, x2, x3, x4, x5, x6, x7);
+        float acc = wf.x * xf.x * (float)dot + wf.y * xf.y;
+        float sum = row8_sum_dpp(acc);
+        if (ksub == 7) {
+            int i_local = local_row >> 2;
+            int c = local_row & 3;
+            s_terms[local_row] = xn[c * 2048 + i_base + i_local] * fast_sigmoid(sum);
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        float m = 0.25f * (s_terms[tid * 4 + 0] + s_terms[tid * 4 + 1] + s_terms[tid * 4 + 2] + s_terms[tid * 4 + 3]);
+        out_f32[i_base + tid] = m;
+        int gb = blockIdx.x * 2 + (tid >> 5);
+        quantize_q8_32lanes(m, tid & 31, out_qs + gb * 8, out_ds + gb);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void q5_soa_gemv_sdot4_hc_lds(
+    const uint4*        __restrict__ w_qs,
+    const unsigned int* __restrict__ w_qh,
+    const half2*        __restrict__ w_dm,
+    const int*          __restrict__ x_qs,
+    const half2*        __restrict__ x_ds,
+    const float*        __restrict__ inject,
+    float*              __restrict__ res_hc,
+    int rows,
+    int k_blocks
+) {
+    __shared__ int   s_xqs[128 * 8];
+    __shared__ half2 s_xds[128];
+    __shared__ float s_out[16];
+    __shared__ float s_inj[4];
+
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;
+    int lane_id = tid & 63;
+
+    ((int4*)s_xqs)[tid] = ((const int4*)x_qs)[tid];
+    if (tid < 128) s_xds[tid] = x_ds[tid];
+    if (tid < 4)   s_inj[tid] = 2.0f * fast_sigmoid(inject[tid]);
+    __syncthreads();
+
+    int base_row = blockIdx.x << 4;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        int row = base_row + wave_id * 4 + r;
+        size_t row_off = (size_t)row * (size_t)k_blocks;
+        const uint4* rq = w_qs + row_off;
+        const unsigned int* rh = w_qh + row_off;
+        const half2* rd = w_dm + row_off;
+        int b0 = (lane_id + ((row & 15) << 2)) & 63;
+        int b1 = b0 + 64;
+
+        const int* xp0 = s_xqs + (b0 << 3);
+        float2 wf0 = __half22float2(rd[b0]);
+        float2 xf0 = __half22float2(s_xds[b0]);
+        int dot0 = q5_sdot4_regs(rq[b0], rh[b0], xp0[0], xp0[1], xp0[2], xp0[3], xp0[4], xp0[5], xp0[6], xp0[7]);
+        float acc = wf0.x * xf0.x * (float)dot0 + wf0.y * xf0.y;
+
+        const int* xp1 = s_xqs + (b1 << 3);
+        float2 wf1 = __half22float2(rd[b1]);
+        float2 xf1 = __half22float2(s_xds[b1]);
+        int dot1 = q5_sdot4_regs(rq[b1], rh[b1], xp1[0], xp1[1], xp1[2], xp1[3], xp1[4], xp1[5], xp1[6], xp1[7]);
+        acc += wf1.x * xf1.x * (float)dot1 + wf1.y * xf1.y;
+
+        float sum = wave64_sum_dpp(acc);
+        if (lane_id == 0) s_out[wave_id * 4 + r] = sum;
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        int c = tid >> 4;
+        int r = tid & 15;
+        res_hc[c * 2048 + base_row + r] += s_out[r] * s_inj[c];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void moe_gate_up_swiglu_q5_all(
+    const uint4*        __restrict__ wg_qs, const unsigned int* __restrict__ wg_qh, const half2* __restrict__ wg_dm,
+    const uint4*        __restrict__ wu_qs, const unsigned int* __restrict__ wu_qh, const half2* __restrict__ wu_dm,
+    const uint4*        __restrict__ wgsh_qs, const unsigned int* __restrict__ wgsh_qh, const half2* __restrict__ wgsh_dm,
+    const uint4*        __restrict__ wush_qs, const unsigned int* __restrict__ wush_qh, const half2* __restrict__ wush_dm,
+    const int*          __restrict__ x_qs,  const half2* __restrict__ x_ds,
+    const int*          __restrict__ exp_ids,
+    int*                __restrict__ out_mid_qs,
+    half2*              __restrict__ out_mid_ds
+) {
+    __shared__ float s_mid[32];
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;
+    int lane_id = tid & 63;
+    int slot = blockIdx.y;
+    int base_row = blockIdx.x << 5;
+
+    int b = lane_id;
+    float2 xf = __half22float2(x_ds[b]);
+    const int* xp = x_qs + (b << 3);
+    int x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+    int x4 = xp[4], x5 = xp[5], x6 = xp[6], x7 = xp[7];
+
+    size_t base_off = (slot < 8)
+        ? ((size_t)exp_ids[slot] * 512 + base_row) * 64 + b
+        : (size_t)base_row * 64 + b;
+    const uint4* bg_qs        = (slot < 8) ? (wg_qs + base_off) : (wgsh_qs + base_off);
+    const unsigned int* bg_qh = (slot < 8) ? (wg_qh + base_off) : (wgsh_qh + base_off);
+    const half2* bg_dm        = (slot < 8) ? (wg_dm + base_off) : (wgsh_dm + base_off);
+    const uint4* bu_qs        = (slot < 8) ? (wu_qs + base_off) : (wush_qs + base_off);
+    const unsigned int* bu_qh = (slot < 8) ? (wu_qh + base_off) : (wush_qh + base_off);
+    const half2* bu_dm        = (slot < 8) ? (wu_dm + base_off) : (wush_dm + base_off);
+
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        int r_loc = (it << 2) + wave_id;
+        size_t roff = (size_t)r_loc * 64;
+        float2 gf = __half22float2(bg_dm[roff]);
+        float2 uf = __half22float2(bu_dm[roff]);
+        int dg = q5_sdot4_regs(bg_qs[roff], bg_qh[roff], x0, x1, x2, x3, x4, x5, x6, x7);
+        int du = q5_sdot4_regs(bu_qs[roff], bu_qh[roff], x0, x1, x2, x3, x4, x5, x6, x7);
+
+        float sg = gf.x * xf.x * (float)dg + gf.y * xf.y;
+        float su = uf.x * xf.x * (float)du + uf.y * xf.y;
+        float g_sum = wave64_sum_dpp(sg);
+        float u_sum = wave64_sum_dpp(su);
+        if (lane_id == 0) s_mid[r_loc] = fast_silu(g_sum) * u_sum;
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        int gb = slot * 16 + blockIdx.x;
+        quantize_q8_32lanes(s_mid[tid], tid, out_mid_qs + gb * 8, out_mid_ds + gb);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void moe_down_sdot4_hc_q5(
+    const uint4*        __restrict__ wd_qs, const unsigned int* __restrict__ wd_qh, const half2* __restrict__ wd_dm,
+    const uint4*        __restrict__ wdsh_qs, const unsigned int* __restrict__ wdsh_qh, const half2* __restrict__ wdsh_dm,
+    const int*          __restrict__ mid_qs,
+    const half2*        __restrict__ mid_ds,
+    const int*          __restrict__ exp_ids,
+    const float*        __restrict__ exp_weights,
+    const float*        __restrict__ inject,
+    float*              __restrict__ res_hc
+) {
+    __shared__ float s_out[16];
+    __shared__ float s_inj[4];
+
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;
+    int lane_id = tid & 63;
+    int sub_row = lane_id >> 4;
+    int b       = lane_id & 15;
+    int base_row = blockIdx.x << 4;
+    int row     = base_row + (wave_id << 2) + sub_row;
+
+    if (tid < 4) s_inj[tid] = 2.0f * fast_sigmoid(inject[tid]);
+
+    float total_acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        int eid = exp_ids[k];
+        float w = exp_weights[k];
+        size_t off = ((size_t)eid * 2048 + row) * 16 + b;
+        float2 df = __half22float2(wd_dm[off]);
+        int mb = k * 16 + b;
+        float2 xf = __half22float2(mid_ds[mb]);
+        const int* mp = mid_qs + (mb << 3);
+        int dot = q5_sdot4_regs(wd_qs[off], wd_qh[off], mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
+        total_acc += w * (df.x * xf.x * (float)dot + df.y * xf.y);
+    }
+
+    {
+        float w = exp_weights[8];
+        size_t off = (size_t)row * 16 + b;
+        float2 df = __half22float2(wdsh_dm[off]);
+        int mb = 8 * 16 + b;
+        float2 xf = __half22float2(mid_ds[mb]);
+        const int* mp = mid_qs + (mb << 3);
+        int dot = q5_sdot4_regs(wdsh_qs[off], wdsh_qh[off], mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
+        total_acc += w * (df.x * xf.x * (float)dot + df.y * xf.y);
+    }
+
+    float row_sum = row16_sum_dpp(total_acc);
+    if (b == 15) s_out[(wave_id << 2) + sub_row] = row_sum;
+    __syncthreads();
+
+    if (tid < 64) {
+        int c = tid >> 4;
+        int r = tid & 15;
+        res_hc[c * 2048 + base_row + r] += s_out[r] * s_inj[c];
+    }
+}
+
