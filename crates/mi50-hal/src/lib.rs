@@ -104,6 +104,30 @@ impl DeviceBuffer {
         unsafe { check(hipMemcpyAsync(self.ptr, src.ptr, bytes, 3, stream.raw)) } // 3 = hipMemcpyDeviceToDevice
     }
 
+    /// Copia asincrona D2D (VRAM -> VRAM) con offset espliciti su sorgente e destinazione.
+    pub fn copy_dev_offset_d2d_async(
+        &self,
+        dst_offset: usize,
+        src: &DeviceBuffer,
+        src_offset: usize,
+        bytes: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        assert!(dst_offset + bytes <= self.size && src_offset + bytes <= src.size);
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            check(hipMemcpyAsync(
+                self.ptr.add(dst_offset),
+                src.ptr.add(src_offset),
+                bytes,
+                3, // hipMemcpyDeviceToDevice
+                stream.raw,
+            ))
+        }
+    }
+
     /// # Safety
     /// Caller must ensure `src_ptr` is a valid device pointer with at least `bytes` readable bytes.
     pub unsafe fn copy_from_device_ptr_async(&self, src_ptr: *const c_void, bytes: usize, stream: &Stream) -> Result<()> {
@@ -136,6 +160,19 @@ impl DeviceBuffer {
         assert!(bytes <= self.size);
         unsafe {
             check(hipMemcpyDtoHAsync(data.as_mut_ptr() as *mut c_void, self.ptr, bytes, stream.raw))
+        }
+    }
+
+    /// Copia asincrona GPU -> Host a partire da uno specifico offset in byte (usata per snapshot multi-slot).
+    pub fn copy_to_host_at(&self, data: &mut [u8], src_offset: usize, stream: &Stream) -> Result<()> {
+        assert!(src_offset + data.len() <= self.size);
+        unsafe {
+            check(hipMemcpyDtoHAsync(
+                data.as_mut_ptr() as *mut c_void,
+                self.ptr.add(src_offset),
+                data.len(),
+                stream.raw,
+            ))
         }
     }
 }
@@ -332,6 +369,8 @@ pub const VERIFY_M2_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ver
 pub const PREFILL_TILED_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill_tiled.hsaco"));
 
 pub const VISION_VIT_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vision_vit.hsaco"));
+
+pub const MULTI_DECODE_HSACO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/multi_decode.hsaco"));
 
 extern "C" {
     fn mi50_stbi_load_from_memory(buf: *const u8, len: i32, x: *mut i32, y: *mut i32) -> *mut u8;

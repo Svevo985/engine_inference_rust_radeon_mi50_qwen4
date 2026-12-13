@@ -65,5 +65,6 @@ fn main() {
     compile_hip("kernels/verify_m2.hip", "verify_m2.hsaco", &out_dir);
     compile_hip("kernels/prefill_tiled.hip", "prefill_tiled.hsaco", &out_dir);
     compile_hip("kernels/vision_vit.hip", "vision_vit.hsaco", &out_dir);
+    compile_hip("kernels/multi_decode.hip", "multi_decode.hsaco", &out_dir);
     compile_c_lib("csrc/stb_image_wrap.c", "stb_image_wrap", &out_dir);
 }

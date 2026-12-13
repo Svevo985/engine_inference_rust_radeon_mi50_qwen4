@@ -1,8 +1,9 @@
 use crate::json::Json;
 use qwen4_core::tokenizer::BpeTokenizer;
 use qwen4_core::vision::VisionEncoder;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,7 +91,89 @@ pub enum SegmentPlan {
 
 pub enum OwnedSegment {
     Tokens(Vec<i32>),
-    Image { embeds: Vec<f32>, nx: usize, ny: usize },
+    Image { embeds: Arc<Vec<f32>>, nx: usize, ny: usize },
+}
+
+struct CachedImageEntry {
+    h1: u64,
+    h2: u64,
+    byte_len: usize,
+    embeds: Arc<Vec<f32>>,
+    nx: usize,
+    ny: usize,
+}
+
+pub struct VisionEmbedCache {
+    entries: VecDeque<CachedImageEntry>,
+    max_entries: usize,
+}
+
+impl VisionEmbedCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(max_entries),
+            max_entries,
+        }
+    }
+
+    pub fn get(&mut self, h1: u64, h2: u64, byte_len: usize) -> Option<(Arc<Vec<f32>>, usize, usize)> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.h1 == h1 && e.h2 == h2 && e.byte_len == byte_len)?;
+        let entry = self.entries.remove(pos)?;
+        let res = (entry.embeds.clone(), entry.nx, entry.ny);
+        self.entries.push_back(entry);
+        Some(res)
+    }
+
+    pub fn insert(&mut self, h1: u64, h2: u64, byte_len: usize, embeds: Arc<Vec<f32>>, nx: usize, ny: usize) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.h1 == h1 && e.h2 == h2 && e.byte_len == byte_len)
+        {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(CachedImageEntry {
+            h1,
+            h2,
+            byte_len,
+            embeds,
+            nx,
+            ny,
+        });
+    }
+}
+
+fn hash_image_bytes(data: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (i, &b) in data.iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .wrapping_add((b as u64) ^ ((i as u64) << 8));
+    }
+    (h1, h2)
+}
+
+fn push_image_cache_keys(h1: u64, h2: u64, n: usize, out: &mut Vec<i32>) {
+    out.reserve(n);
+    for k in 0..n {
+        let mixed = h1.wrapping_add((k as u64).wrapping_mul(0x9e3779b97f4a7c15))
+            ^ h2.rotate_left((k & 63) as u32);
+        // Strictly negative sentinel in [-1_073_741_824 .. -1], never collides with BPE tokens (>= 0)
+        let sentinel = -1 - (((mixed ^ (mixed >> 32)) & 0x3FFF_FFFF) as i32);
+        out.push(sentinel);
+    }
 }
 
 pub struct PromptPlan {
@@ -98,9 +181,9 @@ pub struct PromptPlan {
     pub has_images: bool,
     pub enable_thinking: bool,
     pub openai_prepend_think: bool,
-    pub system_end_tok: Option<usize>,
-    pub stable_end_tok: Option<usize>,
-    pub pre_gen_end_tok: Option<usize>,
+    pub system_end_mark: Option<(usize, usize)>,
+    pub stable_end_mark: Option<(usize, usize)>,
+    pub pre_gen_end_mark: Option<(usize, usize)>,
     pub tool_registry: ToolRegistry,
 }
 
@@ -115,30 +198,70 @@ impl PromptPlan {
             .sum()
     }
 
-    pub fn materialize(self, vision: Option<&VisionEncoder>) -> Result<BuiltPrompt, String> {
-        let t_vis0 = Instant::now();
+    pub fn materialize(
+        self,
+        vision: Option<&VisionEncoder>,
+        vis_cache: &mut VisionEmbedCache,
+    ) -> Result<BuiltPrompt, String> {
         let mut out_segs = Vec::with_capacity(self.segs.len());
+        let mut cache_keys = Vec::with_capacity(self.approx_token_len());
+        let mut seg_kv_starts = Vec::with_capacity(self.segs.len() + 1);
+        let mut kv_total = 0usize;
+        let mut vis_s = 0.0f64;
+        let mut vis_hits = 0usize;
+        let mut vis_misses = 0usize;
+
         for s in self.segs {
+            seg_kv_starts.push(kv_total);
             match s {
-                SegmentPlan::Tokens(v) => out_segs.push(OwnedSegment::Tokens(v)),
+                SegmentPlan::Tokens(v) => {
+                    kv_total += v.len();
+                    cache_keys.extend_from_slice(&v);
+                    out_segs.push(OwnedSegment::Tokens(v));
+                }
                 SegmentPlan::ImageBytes(raw) => {
-                    let enc = vision.ok_or("Vision encoder not loaded (pass --mmproj)")?;
-                    let (embeds, nx, ny) = enc
-                        .encode_image_bytes(&raw)
-                        .map_err(|e| format!("Vision encode error: {}", e))?;
+                    let (h1, h2) = hash_image_bytes(&raw);
+                    let len = raw.len();
+                    let (embeds, nx, ny) = if let Some(hit) = vis_cache.get(h1, h2, len) {
+                        vis_hits += 1;
+                        hit
+                    } else {
+                        let enc = vision.ok_or("Vision encoder not loaded (pass --mmproj)")?;
+                        let t0 = Instant::now();
+                        let (emb_vec, nx, ny) = enc
+                            .encode_image_bytes(&raw)
+                            .map_err(|e| format!("Vision encode error: {}", e))?;
+                        vis_s += t0.elapsed().as_secs_f64();
+                        vis_misses += 1;
+                        let emb_arc = Arc::new(emb_vec);
+                        vis_cache.insert(h1, h2, len, emb_arc.clone(), nx, ny);
+                        (emb_arc, nx, ny)
+                    };
+                    let n = nx * ny;
+                    kv_total += n;
+                    push_image_cache_keys(h1, h2, n, &mut cache_keys);
                     out_segs.push(OwnedSegment::Image { embeds, nx, ny });
                 }
             }
         }
+        seg_kv_starts.push(kv_total);
+
+        let resolve_mark = |m: Option<(usize, usize)>| -> Option<usize> {
+            m.and_then(|(si, off)| seg_kv_starts.get(si).map(|&base| (base + off).min(kv_total)))
+        };
+
         Ok(BuiltPrompt {
             segs: out_segs,
+            cache_keys,
             has_images: self.has_images,
-            vis_s: if self.has_images { t_vis0.elapsed().as_secs_f64() } else { 0.0 },
+            vis_s,
+            vis_hits,
+            vis_misses,
             enable_thinking: self.enable_thinking,
             openai_prepend_think: self.openai_prepend_think,
-            system_end_tok: self.system_end_tok,
-            stable_end_tok: self.stable_end_tok,
-            pre_gen_end_tok: self.pre_gen_end_tok,
+            system_end_tok: resolve_mark(self.system_end_mark),
+            stable_end_tok: resolve_mark(self.stable_end_mark),
+            pre_gen_end_tok: resolve_mark(self.pre_gen_end_mark),
             tool_registry: self.tool_registry,
         })
     }
@@ -146,8 +269,11 @@ impl PromptPlan {
 
 pub struct BuiltPrompt {
     pub segs: Vec<OwnedSegment>,
+    pub cache_keys: Vec<i32>,
     pub has_images: bool,
     pub vis_s: f64,
+    pub vis_hits: usize,
+    pub vis_misses: usize,
     pub enable_thinking: bool,
     pub openai_prepend_think: bool,
     pub system_end_tok: Option<usize>,
@@ -472,8 +598,8 @@ pub fn build_prompt_plan(
     let mut segs: Vec<SegmentPlan> = Vec::new();
     let mut cur_toks: Vec<i32> = Vec::new();
     let mut has_images = false;
-    let mut system_end_tok: Option<usize> = None;
-    let mut stable_end_tok: Option<usize> = None;
+    let mut system_end_mark: Option<(usize, usize)> = None;
+    let mut stable_end_mark: Option<(usize, usize)> = None;
 
     let mut emit_system_block = |text: &str| {
         if text.trim().is_empty() {
@@ -504,15 +630,15 @@ pub fn build_prompt_plan(
             sys_parts.push(tools_prompt.clone());
         }
         emit_system_block(&sys_parts.join("\n\n"));
-        if segs.is_empty() && !cur_toks.is_empty() {
-            system_end_tok = Some(cur_toks.len());
+        if !cur_toks.is_empty() {
+            system_end_mark = Some((segs.len(), cur_toks.len()));
         }
 
         if let Some(messages) = body_json.get("messages").and_then(|v| v.as_arr()) {
             let n_msgs = messages.len();
             for (idx, msg) in messages.iter().enumerate() {
-                if !has_images && segs.is_empty() && idx + 1 == n_msgs && !cur_toks.is_empty() {
-                    stable_end_tok = Some(cur_toks.len());
+                if idx + 1 == n_msgs && (!segs.is_empty() || !cur_toks.is_empty()) {
+                    stable_end_mark = Some((segs.len(), cur_toks.len()));
                 }
                 let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
                 if role == "assistant" {
@@ -717,8 +843,8 @@ pub fn build_prompt_plan(
             let mut injected_tools = false;
             let n_msgs = messages.len();
             for (idx, msg) in messages.iter().enumerate() {
-                if !has_images && segs.is_empty() && idx + 1 == n_msgs && !cur_toks.is_empty() {
-                    stable_end_tok = Some(cur_toks.len());
+                if idx + 1 == n_msgs && (!segs.is_empty() || !cur_toks.is_empty()) {
+                    stable_end_mark = Some((segs.len(), cur_toks.len()));
                 }
                 let role_raw = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
                 let role = if role_raw == "developer" { "system" } else { role_raw };
@@ -820,8 +946,8 @@ pub fn build_prompt_plan(
                 cur_toks.push(im_end);
                 cur_toks.extend_from_slice(&tok.encode_plain("\n"));
 
-                if role == "system" && system_end_tok.is_none() && segs.is_empty() {
-                    system_end_tok = Some(cur_toks.len());
+                if role == "system" && system_end_mark.is_none() {
+                    system_end_mark = Some((segs.len(), cur_toks.len()));
                 }
             }
 
@@ -844,8 +970,10 @@ pub fn build_prompt_plan(
                     sys_hdr.extend_from_slice(&cur_toks);
                     cur_toks = sys_hdr;
                 }
-                system_end_tok = Some(add_len);
-                stable_end_tok = stable_end_tok.map(|v| v + add_len);
+                system_end_mark = Some((0, add_len));
+                if let Some((0, off)) = stable_end_mark {
+                    stable_end_mark = Some((0, off + add_len));
+                }
             }
         } else if let Some(p) = body_json.get("prompt").and_then(|v| v.as_str()) {
             cur_toks.push(im_start);
@@ -856,6 +984,17 @@ pub fn build_prompt_plan(
         }
     }
 
+    // Record pre_gen_end_mark right BEFORE `<|im_start|>assistant\n<think>` (works for text AND multimodal)
+    let pre_gen_end_mark = if !segs.is_empty() || cur_toks.len() > 8 {
+        let m = (segs.len(), cur_toks.len());
+        if stable_end_mark.is_none() {
+            stable_end_mark = Some(m);
+        }
+        Some(m)
+    } else {
+        None
+    };
+
     // Standard Qwen4 generation prompt: `<|im_start|>assistant\n<think>` (or `<think></think>` when off)
     cur_toks.push(im_start);
     cur_toks.extend_from_slice(&tok.encode_plain("assistant\n"));
@@ -863,18 +1002,6 @@ pub fn build_prompt_plan(
     if !enable_thinking {
         cur_toks.push(think_close);
     }
-
-    // Also provide pre_gen_end_tok right BEFORE `<|im_start|>assistant\n<think>`
-    let pre_gen_end_tok = if !has_images && segs.is_empty() && cur_toks.len() > 8 {
-        let gen_prefix_len = if enable_thinking { 3 } else { 4 };
-        let pre_len = cur_toks.len().saturating_sub(gen_prefix_len);
-        if stable_end_tok.is_none() {
-            stable_end_tok = Some(pre_len);
-        }
-        Some(pre_len)
-    } else {
-        None
-    };
 
     if !cur_toks.is_empty() {
         segs.push(SegmentPlan::Tokens(cur_toks));
@@ -887,9 +1014,9 @@ pub fn build_prompt_plan(
         has_images,
         enable_thinking,
         openai_prepend_think,
-        system_end_tok,
-        stable_end_tok,
-        pre_gen_end_tok,
+        system_end_mark,
+        stable_end_mark,
+        pre_gen_end_mark,
         tool_registry,
     })
 }

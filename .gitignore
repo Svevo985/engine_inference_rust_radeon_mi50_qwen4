@@ -30,4 +30,7 @@ bench/results/_snapshots/
 bench/results/*.json
 bench/results/*.txt
 bench/results/invalid_flatpath/
+bench/__pycache__/
+bench/_backup_pre_q5_goal/
+bench/_staged_t06/
 *.bak

@@ -2,30 +2,32 @@
 
 High-performance, zero-framework inference engine written in **Rust** with custom **ROCm / HIP** kernels (`gfx906`), designed specifically for **AMD Radeon Instinct MI50 (32 GB HBM2)** GPUs (60 CU, measured HBM2 bandwidth **832.49 GB/s**, hardware `v_dot4_i32_i8`).
 
-The engine targets hybrid **Qwen4-35B-A3B** architectures (**30 Gated DeltaNet SSM $O(1)$ layers** + **10 QSA Sparse Attention Top-2048 layers**, **256 Routed Experts Top-8 + 1 Shared Expert**, **4-stream Hyperconnections**, and **20.5B PLE N-gram** parameters via `mmap` with `Advice::Random`), supporting up to **204,800 tokens** of context in VRAM (`24.54 GiB / 32.00 GiB`, `VmSwap = 0 kB`).
+The engine targets hybrid **Qwen4-35B-A3B** architectures (**30 Gated DeltaNet SSM $O(1)$ layers** + **10 QSA Sparse Attention Top-2048 layers**, **256 Routed Experts Top-8 + 1 Shared Expert**, **4-stream Hyperconnections**, **Vision `mmproj-BF16`**, and **20.5B PLE N-gram** parameters via `mmap`), supporting **continuous batching (`--parallel 4`)**, **Paged KV Pool + Copy-on-Write prefix cloning (`1.73 ms`)**, and up to **262,144 tokens** shared dynamically across concurrent slots in 32 GB VRAM (`168K` single-slot NIAH verified under `--parallel 4`, `VmSwap = 0 kB`).
 
 ---
 
 ## Verified Performance (AMD Radeon Instinct MI50 32GB)
 
-All numbers below are measured directly on MI50 silicon (`gfx906`, `VmSwap = 0 kB`, 100% coherent output):
+All numbers below are measured directly on MI50 silicon (`gfx906`, `VmSwap = 0 kB`, 0 kernel register/scratch spills):
 
-| Milestone / Configuration | Decode (`batch = 1`) | Prefill | Notes |
-| :--- | :---: | :---: | :--- |
-| Initial Rust Baseline | `23.40 tok/s` | `22 tok/s` | Unoptimized initial kernels |
-| `llama.cpp` reference on MI50 | `~39.0 tok/s` (`< 8â€“12 tok/s` @ 200K) | `717 tok/s` | Dense KV / framework overhead |
-| `u1-final` (HIP kernel fixes + clock lock) | `70.85 tok/s` | `73.04 tok/s` | `sdot4` Q4SoA + clock stabilization |
-| `u3-hipgraph` (HIP Graph Capture) | `77.13 tok/s` | `79.00 tok/s` | ~680 kernels/token in single `hipGraphExec_t` (`0.20 ms` CPU overhead) |
-| `x2-madvise` (`v5.0-pre`) | `89.12 tok/s` sustained | `84.43 tok/s` | `PLE Layer 1` + `Advice::Random` + FP16 SSM state (`30 MiB`) |
-| `check-s2` (Kernel fusion & occupancy) | `110.96 tok/s` | `113.37 tok/s` | Fused HC/SwiGLU Q8 & occupancy tuning |
-| **`v4` Production (`batch = 1` + Tiled Prefill + 200K Sparse Indexer)** | **`132.2 â€“ 134.0 tok/s`** (`ctx <= 4K`)<br>**`127.4 tok/s`** via HTTP SSE `:8085` (`TTFT = 82.3 ms`)<br>**`112.76 tok/s` @ `200,000` ctx** (`8.86 ms/tok`) | **`1,001.0 tok/s`** (`4096 tok`)<br>**`908.3 tok/s`** (`150 tok`, `match=true`) | `qwen4-obliterated-v4.mi50q`, `8.33 s` load time, `24.54 GiB` VRAM @ 200K, `NIAH 32K PASS=true` (`957.3 tok/s`), Snapshot 4K `save=69 ms / load=51 ms` |
-| `MTP K=1, M=2` *(Experimental, disabled in production)* | `149.5 â€“ 151.2 tok/s` (`Acc@1 = 80â€“83%`) | â€” | Kept disabled on `:8085` (`1 ULP` residual drift on `m=1` Layer 24 prevents 100% greedy invariance) |
+| Milestone / Configuration | Decode (`batch = 1`) | Multi-Agent (`--parallel 4`) | Prefill | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| Initial Rust Baseline | `23.40 tok/s` | — | `22 tok/s` | Unoptimized initial kernels |
+| `llama.cpp` reference on MI50 | `~39.0 tok/s` (`< 8–12 tok/s` @ 200K) | — | `717 tok/s` | Dense KV / framework overhead |
+| `u1-final` (HIP kernel fixes + clock lock) | `70.85 tok/s` | — | `73.04 tok/s` | `sdot4` Q4SoA + clock stabilization |
+| `u3-hipgraph` (HIP Graph Capture) | `77.13 tok/s` | — | `79.00 tok/s` | ~680 kernels/token in single `hipGraphExec_t` |
+| `x2-madvise` / `check-s2` | `89.12` $\rightarrow$ `110.96 tok/s` | — | `84` $\rightarrow$ `113 tok/s` | `PLE Layer 1` + `Advice::Random` + FP16 SSM state (`30 MiB`) |
+| **`v4` Q4 (`batch = 1` + Tiled Prefill + 200K)** | **`132.2 – 134.0 tok/s`** (`ctx <= 4K`)<br>**`112.76 tok/s` @ `200,000` ctx** | — | **`1,001.0 tok/s`** (`4096 tok`) | `qwen4-obliterated-v4.mi50q`, `24.54 GiB` VRAM @ 200K, `NIAH 32K PASS` |
+| **`T07E` Q5SoA Multi-Agente** | `121.76 tok/s` (`:8085`)<br>`119.07 tok/s` (`--profile`) | `195.30 agg` (`--multi-slot`)<br>`142.80 agg` (`np3`) | `1,004.1 tok/s` (`4K`) | Superseded by `T08–T11` |
+| **`T11` Paged KV 256K CoW + Prefill GQA-8 + `HC60` (Production `:8085`)** | **`118.20 tok/s`** HTTP SSE `:8085` (`TTFT=119.2 ms`)<br>**`122.25 tok/s`** (`T09` `B=1` record) / **`120.86 tok/s`** (`T11` suite)<br>**`106–109 tok/s` @ `200,000` ctx** (`T08`) | **`206.82 agg tok/s`** (`--multi-slot-test`, `<2048`, `0/130` slot 0)<br>**`198.33 agg tok/s`** (`>=2048` sparse, `0/32` all 4 slots)<br>**`183.78 agg tok/s`** via HTTP `:8085` (`4` SSE, `TTFT=593.7 ms`)<br>**`156.80 agg tok/s`** su `run_q5_suite.py --parallel 4` (`TTFT=0.357 s`) | **`1,351.4 tok/s`** (`4K`, `T10` record)<br>**`1,345.5–1,350.2 tok/s`** (`4K`, `T11`, `next=4368`)<br>**`1,043.6 tok/s`** (`150 tok`, `match=true`) | `qwen4-embedl-q5.mi50q` + `mmproj-BF16.gguf`, Paged KV Pool `256` tok/page + `CoW` (`clone=1.734 ms`), **168,045-token single-slot NIAH PASS** on `--parallel 4 --max-ctx 262144`, `token_embd` Q8 in VRAM, `31.07 GiB` VRAM (`0.91 GiB` free), `ZERO_SPILL_OK` |
+| `MTP K=1, M=2` *(Experimental, disabled in production)* | `149.5 – 151.2 tok/s` (`Acc@1 = 80–83%`) | — | — | Kept disabled on `:8085` (`1 ULP` residual drift prevents 100% greedy invariance) |
 
-### Residual Optimization Margin
+### Key Implemented Features (`T08–T11`)
 
-- **Prefill (`1,001 tok/s` â†’ `~2,200â€“3,000+ tok/s`):** Token-grouped MoE GEMM and larger `64x64` LDS `sdot4` tiles.
-- **Decode `batch = 1` (`133 tok/s` short / `112.8 tok/s` @ 200K â†’ `+10â€“15%`):** Fusing remaining small router/indexer kernels and trimming CPU PLE lookup jitter (`~145â€“155 tok/s` short, `~120â€“130 tok/s` @ 200K).
-- **MTP `M=2` (`151 tok/s` â†’ `165â€“190+ tok/s`):** Resolving the `1 ULP` mismatch on `m=1` Layer 24 and optimizing `VerifyM2` below `9.0 ms/cycle`.
+- **Decode `T08` (`B=1`):** `token_embd.weight` (`Q8_0`, 515.3 MiB) in VRAM with `graph_layer0`//PLE CPU overlap, zero-atomic `p256` HC/MLP kernels (`_p256`), fused `gdn_conv_and_state_step_q8`, and ballot `cand_filter_g` (`122.75 tok/s` `--profile`).
+- **Multi-Agent `T09` (`B=4`):** `qsa_flash_decode_dense_1step_mb`, fused `gdn_conv_and_state_step_q8_mb`, `p256` HC `_mb`, LDS+`_nxt` prefetch in `q5_soa_gemv_k64_mr4_smallb`, and `PREFILL_SLICE=256` chunked prefill interleaving.
+- **Prefill `T10` (`4K`):** `PREFILL_MAX_CHUNK=1024`, GQA 8:1 `qsa_flash_prefill_gqa8_tile4_batch` + `dense_2tok_batch` (`uint4`), zero-atomic `moe_down_q5_zero_atomic_batch` -> `hc_accum_to_res_batch_v2`, 2D `int4` MoE Gate+Up `v3`, and `q5_soa_gemm_tiled64x64_sdot4` (`1,345–1,351 tok/s`).
+- **Paged KV Pool + CoW `T11`:** `256`-token pages (`1,024` shared pages = `256K` pool) across all `4` slots (`slot_max_ctx = 262,144`), Copy-on-Write `clone_slot_prefix_d2d` (`1.734 ms`), LRU idle-slot eviction (`ensure_free_pages`), and `256`-token sliced `b_idx_scores` (`64 MiB` vs `256 MiB`) keeping `:8085` Vision BF16 safely inside 32 GB (`31.07 / 31.98 GiB`).
 
 ---
 
@@ -35,25 +37,26 @@ The workspace is organized into four crates:
 
 | Crate | Role |
 | :--- | :--- |
-| `crates/mi50-hal` | Low-level ROCm/HIP hardware abstraction layer, `hipcc` build integration (`gfx906`), memory management, HIP Graph capture/replay, and custom `.hip` kernels. |
-| `crates/qwen4-format` | Zero-copy GGUF parser, dequantization/repacking utilities, and the custom `.mi50q` packed binary format (`pack-mi50`) optimized for HBM2 coalesced `sdot4` reads. |
-| `crates/qwen4-core` | Core inference engine (`Qwen4Engine`), BPE tokenizer, tiled prefill + context snapshots (`prefill.rs`), hybrid DeltaNet/QSA decode with 200K Top-2048 Sparse Indexer, MoE routing & fused kernels, and experimental MTP (`mtp.rs`, `verify_m2.rs`, `verify_m3.rs`). |
-| `crates/qwen4-server` | Lightweight OpenAI-compatible HTTP/SSE server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`) with prefix snapshot cache, listening on port `8085`. |
+| `crates/mi50-hal` | Low-level ROCm/HIP hardware abstraction layer, `hipcc` build integration (`gfx906`), memory management, D2D async copies, HIP Graph capture/replay, and custom `.hip` kernels. |
+| `crates/qwen4-format` | Zero-copy GGUF parser, dequantization/repacking utilities, PLE `mmap` batch prefetching (`lookup_batch_f32`), and custom `.mi50q` packed binary format (`pack-mi50`). |
+| `crates/qwen4-core` | Core inference engine (`Qwen4Engine`), multi-slot KV/SSM state management, BPE tokenizer, tiled prefill + D2D prefix clone & snapshots (`prefill.rs`), hybrid DeltaNet/QSA decode with Dual-Graph (`<2048` / `>=2048`), MoE fused router/FFN, and experimental MTP. |
+| `crates/qwen4-server` | Lightweight OpenAI & Anthropic-compatible HTTP/SSE server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/messages`) with continuous batching (`--parallel 4`), prefix snapshot cache, Vision `mmproj-BF16`, listening on port `8085`. |
 
 ### Custom HIP Kernels (`crates/mi50-hal/kernels/`)
 
-- `seq_hybrid.hip` â€” Fused sequential hybrid layer kernels (RMSNorm, QKV/DeltaNet state update, RoPE, QSA Top-2048 Sparse Indexer & Flash-Decode, residual).
-- `moe_hc.hip` â€” High-coalescence Mixture-of-Experts router, top-8 gating, and fused FFN GEMV kernels.
-- `prefill_tiled.hip` â€” Tiled LDS prefill kernels for high-throughput prompt processing (`1,001 tok/s`).
-- `verify_m2.hip` / `verify_m3.hip` â€” Experimental Multi-Token Prediction (MTP) parallel verification kernels.
-- `bench_gemv.hip` â€” Micro-benchmark kernel for HBM2 GEMV bandwidth tuning.
+- `seq_hybrid.hip` — Fused sequential hybrid layer kernels (RMSNorm, QKV/DeltaNet fused conv+state step, `v2_p256` zero-atomic HC, Dual-Graph QSA Dense 1-step / Top-2048 Sparse Indexer with 256-token Paged KV lookup).
+- `moe_hc.hip` — High-coalescence Mixture-of-Experts fused router (`moe_router_gemv_top8_fused_f16`), SwiGLU Q5 (`sdot4`), zero-atomic `_p256` MoE down + Hyperconnections GEMV kernels (`k64_mr2`, `k256_swz`, `hc_lds_v2_p256`, `hc_apply_norm_q8_64_p256`).
+- `multi_decode.hip` — Continuous batching (`B=2..4`) weight-shared multi-slot HIP Graph kernels (`_mb` / `_smallb` / `_p256`) with fused GDN, Paged KV Indexer + Flash-Decode, and unique-expert routing (`206.8–209.3 agg tok/s` offline, `183.8 agg tok/s` HTTP `:8085`).
+- `prefill_tiled.hip` — Tiled `PREFILL_MAX_CHUNK=1024` LDS prefill kernels (`1,345–1,351 tok/s` Q5) with `q5_soa_gemm_tiled64x64_sdot4`, GQA 8:1 `tile4` / `dense_2tok`, `moe_down_q5_zero_atomic_batch`, `v3` `int4` MoE, `gdn_state_update_batch_v2`, and Paged KV translation.
+- `verify_m2.hip` / `verify_m3.hip` — Experimental Multi-Token Prediction (MTP) parallel verification kernels.
+- `bench_gemv.hip` — Micro-benchmark kernel for HBM2 GEMV bandwidth tuning.
 
 ---
 
 ## Requirements
 
 - **GPU:** AMD Radeon Instinct MI50 (32 GB HBM2, `gfx906`)
-- **ROCm / HIP:** `hipcc` and ROCm runtime libraries (`/opt/rocm`)
+- **ROCm / HIP:** `hipcc` and ROCm runtime libraries (`/opt/rocm-6.2.0` / `/opt/rocm`)
 - **Toolchain:** Rust (2021 edition, `cargo`)
 
 ---
@@ -61,43 +64,46 @@ The workspace is organized into four crates:
 ## Build
 
 ```bash
-cargo build --release --target-dir target_vik
+cargo build --release --target-dir target_vik --bin qwen4-bench --bin qwen4-server
 ```
 
 Key binaries produced in `target_vik/release/`:
 
-- `qwen4-server` â€” OpenAI-compatible HTTP/SSE inference server (`0.0.0.0:8085`, `batch = 1` pure)
-- `qwen4-cli` â€” Interactive/CLI inference runner
-- `qwen4-bench` â€” Throughput, prefill, 200K scaling, and needle-in-a-haystack benchmark suite
-- `pack-mi50` â€” GGUF to `.mi50q` converter (`--v3`, `--v4`, `--mtp`, `--mtp-v4`)
-- `verify-golden` â€” Numerical parity verification against reference outputs
-- `bench-hal` â€” Low-level HIP kernel & HBM2 bandwidth micro-benchmark
+- `qwen4-server` — OpenAI & Anthropic-compatible HTTP/SSE server (`0.0.0.0:8085`, `--parallel 4`, Vision `mmproj-BF16`)
+- `qwen4-cli` — Interactive/CLI inference runner
+- `qwen4-bench` — Throughput, prefill, `--multi-slot-test`, 200K scaling, and NIAH benchmark suite
+- `pack-mi50` — GGUF to `.mi50q` converter (`--v3`, `--v4`, `--mtp`, `--mtp-v4`)
+- `verify-golden` — Numerical parity verification against reference outputs
+- `bench-hal` — Low-level HIP kernel & HBM2 bandwidth micro-benchmark
 
 ---
 
 ## Usage & Operational Scripts (`~/Scrivania/Ai/`)
 
-### 1. Start the OpenAI-compatible HTTP server on port `8085` (200K context)
+### 1. Start the Multi-Agent OpenAI/Anthropic HTTP server on port `8085` (256K total pool, 4 slots, Vision)
 
 ```bash
 ~/Scrivania/Ai/run_qwen4_rust_8085.sh
 ```
 
-*(Optionally pass a custom context size, e.g. `~/Scrivania/Ai/run_qwen4_rust_8085.sh 65536`; default is `204800`.)*
+*(Defaults: `CTX=262144`, `PARALLEL=4`, `RAM_CACHE_MB=8192`, `PORT=8085`, `qwen4-embedl-q5.mi50q` + `mmproj-BF16.gguf`.)*
 
 Endpoints exposed on `http://0.0.0.0:8085`:
 
 - `GET /health`
 - `GET /v1/models`
-- `POST /v1/chat/completions` (supports both `stream: true` SSE and `stream: false`)
+- `POST /v1/chat/completions` (supports both `stream: true` SSE and `stream: false`, continuous batching across 4 slots)
+- `POST /v1/messages` (Anthropic-compatible)
 
 ### 2. Run the Test & Benchmark Suite (`~/Scrivania/Ai/test_qwen4_rust.sh`)
 
 ```bash
-~/Scrivania/Ai/test_qwen4_rust.sh api       # Live HTTP/SSE test against :8085
-~/Scrivania/Ai/test_qwen4_rust.sh decode    # Short-context decode benchmark (~133 tok/s)
-~/Scrivania/Ai/test_qwen4_rust.sh prefill   # Tiled prefill (~1,001 tok/s) + exact-match + snapshot
-~/Scrivania/Ai/test_qwen4_rust.sh ctx200k   # Decode scaling from 2K up to 200K context (~112.8 tok/s)
-~/Scrivania/Ai/test_qwen4_rust.sh niah      # Needle-in-a-Haystack 32K (Sparse Indexer Top-2048)
-~/Scrivania/Ai/test_qwen4_rust.sh all       # Run full offline GPU benchmark suite
+~/Scrivania/Ai/test_qwen4_rust.sh api        # Live single-stream HTTP/SSE test against :8085 (118.2 tok/s Q5)
+~/Scrivania/Ai/test_qwen4_rust.sh multi      # Live 4-agent parallel SSE test with CoW prefix against :8085 (183.8 agg tok/s)
+~/Scrivania/Ai/test_qwen4_rust.sh decode     # Short-context decode benchmark (~121–123 tok/s Q5)
+~/Scrivania/Ai/test_qwen4_rust.sh prefill    # Tiled prefill (~1,345–1,351 tok/s Q5) + exact-match + snapshot
+~/Scrivania/Ai/test_qwen4_rust.sh multislot  # Offline B=4 accuracy & throughput (<2048 & >=2048 sparse, ~206.8 agg tok/s)
+~/Scrivania/Ai/test_qwen4_rust.sh ctx200k    # Decode scaling from 2K up to 200K context (106–109 tok/s @ 200K)
+~/Scrivania/Ai/test_qwen4_rust.sh niah       # Needle-In-A-Haystack 32K (Sparse Indexer Top-2048)
+~/Scrivania/Ai/test_qwen4_rust.sh all        # Run full offline GPU benchmark suite
 ```

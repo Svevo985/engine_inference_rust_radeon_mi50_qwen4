@@ -1,4 +1,4 @@
-use qwen4_core::engine::Qwen4Engine;
+use qwen4_core::engine::{GpuSampleStatus, Qwen4Engine};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -126,17 +126,23 @@ pub struct SampleOutcome {
     pub escaped_loop: Option<usize>,
 }
 
-pub fn sample_from_logits(
-    logits: &mut [f32],
+struct PreparedSampling {
+    temp: f32,
+    rep_pen: f32,
+    pres_pen: f32,
+    think_bias: f32,
+    escaped_loop: Option<usize>,
+    need_logits: bool,
+}
+
+/// Rileva loop periodici, calcola bias di chiusura thinking e stabilisce se servono i logits.
+fn prepare_sampling_step(
     greedy_tok: i32,
     cfg: &SamplingConfig,
     history: &[i32],
     think_steps: usize,
     guard: &mut LoopGuard,
-    rng: &mut Rng,
-) -> SampleOutcome {
-    guard.tick_ttl();
-
+) -> Result<PreparedSampling, SampleOutcome> {
     let mut escaped_loop = None;
     let mut temp = cfg.temperature;
     let mut rep_pen = cfg.repeat_penalty;
@@ -146,11 +152,11 @@ pub fn sample_from_logits(
         guard.consecutive_loop_steps += 1;
         guard.recovery_attempts += 1;
         if guard.consecutive_loop_steps >= 20 || guard.recovery_attempts >= 6 {
-            return SampleOutcome {
+            return Err(SampleOutcome {
                 token: greedy_tok,
                 aborted_loop: Some((period, history.len())),
                 escaped_loop: None,
-            };
+            });
         }
         guard.add_ban(cycle_tok, 16);
         temp = temp.max(0.95);
@@ -161,7 +167,7 @@ pub fn sample_from_logits(
         guard.consecutive_loop_steps = 0;
     }
 
-    // Apply soft thinking budget bias so very long thoughts close cleanly before burning max_tokens
+    // Bias progressivo verso </think> oltre il thinking budget per evitare troncamenti senza risposta
     let mut think_bias = 0.0f32;
     if cfg.inside_thinking {
         if let Some(budget) = cfg.thinking_budget {
@@ -175,88 +181,45 @@ pub fn sample_from_logits(
         }
     }
 
-    let need_host_logits = temp > 0.0
+    let need_logits = temp > 0.0
         || rep_pen > 1.0
         || pres_pen > 0.0
         || cfg.frequency_penalty > 0.0
         || think_bias > 0.0
         || !guard.banned.is_empty();
 
-    if !need_host_logits {
-        return SampleOutcome { token: greedy_tok, aborted_loop: None, escaped_loop };
-    }
+    Ok(PreparedSampling {
+        temp,
+        rep_pen,
+        pres_pen,
+        think_bias,
+        escaped_loop,
+        need_logits,
+    })
+}
 
-    // Penalize only recent unique tokens (O(repeat_last_n) rather than full vocab scan!)
-    if rep_pen > 1.0 || pres_pen > 0.0 || cfg.frequency_penalty > 0.0 {
-        let win_start = history.len().saturating_sub(cfg.repeat_last_n.max(256));
-        let rep_start = history.len().saturating_sub(cfg.repeat_last_n);
-        let mut counts: HashMap<i32, (u32, bool)> = HashMap::with_capacity(256);
-        for (idx, &t) in history[win_start..].iter().enumerate() {
-            let in_rep = win_start + idx >= rep_start;
-            let e = counts.entry(t).or_insert((0, false));
-            e.0 += 1;
-            e.1 |= in_rep;
-        }
-        for (tok, (cnt, in_rep)) in counts {
-            if let Some(v) = logits.get_mut(tok as usize) {
-                if in_rep && rep_pen > 1.0 {
-                    if *v > 0.0 {
-                        *v /= rep_pen;
-                    } else {
-                        *v *= rep_pen;
-                    }
-                }
-                *v -= pres_pen + (cnt as f32) * cfg.frequency_penalty;
-            }
-        }
+/// Raccoglie le triple `[tok, count, in_repeat_window]` sui soli token recenti della storia.
+fn collect_penalty_triples(cfg: &SamplingConfig, history: &[i32]) -> Vec<[i32; 3]> {
+    if history.is_empty() {
+        return Vec::new();
     }
+    let win_start = history.len().saturating_sub(cfg.repeat_last_n.max(256));
+    let rep_start = history.len().saturating_sub(cfg.repeat_last_n);
+    let mut counts: HashMap<i32, (u32, bool)> = HashMap::with_capacity(256);
+    for (idx, &t) in history[win_start..].iter().enumerate() {
+        let in_rep = win_start + idx >= rep_start;
+        let e = counts.entry(t).or_insert((0, false));
+        e.0 += 1;
+        e.1 |= in_rep;
+    }
+    counts
+        .into_iter()
+        .map(|(tok, (cnt, in_rep))| [tok, cnt as i32, if in_rep { 1 } else { 0 }])
+        .collect()
+}
 
-    for &(btok, _) in &guard.banned {
-        if let Some(v) = logits.get_mut(btok as usize) {
-            *v = f32::NEG_INFINITY;
-        }
-    }
-    if think_bias > 0.0 {
-        if let Some(v) = logits.get_mut(THINK_CLOSE_ID as usize) {
-            *v += think_bias;
-        }
-    }
-
-    if temp <= 0.0 {
-        let mut best_i = greedy_tok.max(0) as usize;
-        let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = i;
-            }
-        }
-        return SampleOutcome { token: best_i as i32, aborted_loop: None, escaped_loop };
-    }
-
-    let mut max_raw = f32::NEG_INFINITY;
-    for &v in logits.iter() {
-        if v > max_raw {
-            max_raw = v;
-        }
-    }
-    if !max_raw.is_finite() {
-        return SampleOutcome { token: greedy_tok, aborted_loop: None, escaped_loop };
-    }
-
-    let inv_t = 1.0f32 / temp.max(1e-5);
-    // exp(-14) < 1e-6, strictly below top_k / min_p / top_p probability cutoff -> avoids scanning/allocating 248K pairs
-    let raw_cut = max_raw - 14.0 * temp.max(1e-5);
-    let mut cands: Vec<(i32, f32)> = Vec::with_capacity(64);
-    for (i, &v) in logits.iter().enumerate() {
-        if v >= raw_cut {
-            cands.push((i as i32, v * inv_t));
-        }
-    }
-    if cands.is_empty() {
-        return SampleOutcome { token: greedy_tok, aborted_loop: None, escaped_loop };
-    }
-
+/// Completa top_k, softmax, min_p, top_p e sampling probabilistico sul set ristretto di candidati (già scalati 1/T).
+fn select_token_from_candidates(cands: &mut Vec<(i32, f32)>, cfg: &SamplingConfig, rng: &mut Rng) -> i32 {
     let k = if cfg.top_k > 0 && cfg.top_k < cands.len() {
         cfg.top_k
     } else {
@@ -271,7 +234,7 @@ pub fn sample_from_logits(
     let max_l = cands[0].1;
     let mut probs: Vec<f32> = Vec::with_capacity(cands.len());
     let mut sum = 0.0f32;
-    for &(_, v) in &cands {
+    for &(_, v) in cands.iter() {
         let p = (v - max_l).exp();
         probs.push(p);
         sum += p;
@@ -281,7 +244,7 @@ pub fn sample_from_logits(
         *p *= inv_s;
     }
 
-    // Apply min_p filter (always retain at least candidate 0)
+    // Filtro min_p (mantiene sempre almeno il candidato 0)
     let mut cut = probs.len();
     if cfg.min_p > 0.0 && cfg.min_p < 1.0 {
         let thresh = probs[0] * cfg.min_p;
@@ -293,7 +256,7 @@ pub fn sample_from_logits(
         }
     }
 
-    // Apply top_p nucleus cut
+    // Filtro top_p nucleus
     if cfg.top_p > 0.0 && cfg.top_p < 1.0 {
         let sub_sum: f32 = probs[..cut].iter().sum();
         let target = cfg.top_p * sub_sum;
@@ -318,11 +281,98 @@ pub fn sample_from_logits(
             break;
         }
     }
-    SampleOutcome { token: chosen, aborted_loop: None, escaped_loop }
+    chosen
 }
 
+pub fn sample_from_logits(
+    logits: &mut [f32],
+    greedy_tok: i32,
+    cfg: &SamplingConfig,
+    history: &[i32],
+    think_steps: usize,
+    guard: &mut LoopGuard,
+    rng: &mut Rng,
+) -> SampleOutcome {
+    let prep = match prepare_sampling_step(greedy_tok, cfg, history, think_steps, guard) {
+        Ok(p) => p,
+        Err(abort) => return abort,
+    };
+
+    if !prep.need_logits {
+        return SampleOutcome { token: greedy_tok, aborted_loop: None, escaped_loop: prep.escaped_loop };
+    }
+
+    if prep.rep_pen > 1.0 || prep.pres_pen > 0.0 || cfg.frequency_penalty > 0.0 {
+        for [tok, cnt, in_rep] in collect_penalty_triples(cfg, history) {
+            if let Some(v) = logits.get_mut(tok as usize) {
+                if in_rep != 0 && prep.rep_pen > 1.0 {
+                    if *v > 0.0 {
+                        *v /= prep.rep_pen;
+                    } else {
+                        *v *= prep.rep_pen;
+                    }
+                }
+                *v -= prep.pres_pen + (cnt as f32) * cfg.frequency_penalty;
+            }
+        }
+    }
+
+    for &(btok, _) in &guard.banned {
+        if let Some(v) = logits.get_mut(btok as usize) {
+            *v = f32::NEG_INFINITY;
+        }
+    }
+    if prep.think_bias > 0.0 {
+        if let Some(v) = logits.get_mut(THINK_CLOSE_ID as usize) {
+            *v += prep.think_bias;
+        }
+    }
+
+    if prep.temp <= 0.0 {
+        let mut best_i = greedy_tok.max(0) as usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return SampleOutcome { token: best_i as i32, aborted_loop: None, escaped_loop: prep.escaped_loop };
+    }
+
+    let mut max_raw = f32::NEG_INFINITY;
+    for &v in logits.iter() {
+        if v > max_raw {
+            max_raw = v;
+        }
+    }
+    if !max_raw.is_finite() {
+        return SampleOutcome { token: greedy_tok, aborted_loop: None, escaped_loop: prep.escaped_loop };
+    }
+
+    let inv_t = 1.0f32 / prep.temp.max(1e-5);
+    let raw_cut = max_raw - 14.0 * prep.temp.max(1e-5);
+    let mut cands: Vec<(i32, f32)> = Vec::with_capacity(64);
+    for (i, &v) in logits.iter().enumerate() {
+        if v >= raw_cut {
+            cands.push((i as i32, v * inv_t));
+        }
+    }
+    if cands.is_empty() {
+        return SampleOutcome { token: greedy_tok, aborted_loop: None, escaped_loop: prep.escaped_loop };
+    }
+
+    SampleOutcome {
+        token: select_token_from_candidates(&mut cands, cfg, rng),
+        aborted_loop: None,
+        escaped_loop: prep.escaped_loop,
+    }
+}
+
+/// T03/T06: Sampling accelerato su GPU (applica penalità/ban in VRAM e trasferisce solo i pochi candidati sopra soglia).
+/// Con `batch_idx == Some(bi)` legge i logits dello slot batched `bi` in `engine.mb_logits` invece di `d_logits`.
 pub fn sample_engine_token(
-    engine: &Qwen4Engine,
+    engine: &mut Qwen4Engine,
     greedy_tok: i32,
     cfg: &SamplingConfig,
     history: &[i32],
@@ -331,21 +381,107 @@ pub fn sample_engine_token(
     rng: &mut Rng,
     logits_buf: &mut [f32],
 ) -> Result<SampleOutcome, Box<dyn std::error::Error>> {
-    // Even if greedy was requested, periodic loop or penalty/budget triggers host logits
-    let need_host = cfg.temperature > 0.0
-        || cfg.repeat_penalty > 1.0
-        || cfg.presence_penalty > 0.0
-        || cfg.frequency_penalty > 0.0
-        || cfg.thinking_budget.is_some()
-        || !guard.banned.is_empty()
-        || detect_periodic_loop(history).is_some();
+    sample_engine_token_at(engine, None, greedy_tok, cfg, history, think_steps, guard, rng, logits_buf)
+}
 
-    if !need_host {
-        return Ok(SampleOutcome { token: greedy_tok, aborted_loop: None, escaped_loop: None });
+#[allow(clippy::too_many_arguments)]
+pub fn sample_engine_token_at(
+    engine: &mut Qwen4Engine,
+    batch_idx: Option<usize>,
+    greedy_tok: i32,
+    cfg: &SamplingConfig,
+    history: &[i32],
+    think_steps: usize,
+    guard: &mut LoopGuard,
+    rng: &mut Rng,
+    logits_buf: &mut [f32],
+) -> Result<SampleOutcome, Box<dyn std::error::Error>> {
+    let prep = match prepare_sampling_step(greedy_tok, cfg, history, think_steps, guard) {
+        Ok(p) => p,
+        Err(abort) => return Ok(abort),
+    };
+
+    if !prep.need_logits {
+        return Ok(SampleOutcome { token: greedy_tok, aborted_loop: None, escaped_loop: prep.escaped_loop });
     }
-    engine.d_logits.copy_to_host(logits_buf, &engine.stream)?;
-    engine.stream.synchronize()?;
-    Ok(sample_from_logits(logits_buf, greedy_tok, cfg, history, think_steps, guard, rng))
+
+    let pen_triples = if prep.rep_pen > 1.0 || prep.pres_pen > 0.0 || cfg.frequency_penalty > 0.0 {
+        collect_penalty_triples(cfg, history)
+    } else {
+        Vec::new()
+    };
+    let ban_ids: Vec<i32> = guard.banned.iter().map(|&(btok, _)| btok).collect();
+    let mut cands = Vec::with_capacity(64);
+
+    match engine.sample_candidates_gpu_at(
+        batch_idx,
+        &pen_triples,
+        &ban_ids,
+        prep.rep_pen,
+        prep.pres_pen,
+        cfg.frequency_penalty,
+        THINK_CLOSE_ID,
+        prep.think_bias,
+        prep.temp,
+        &mut cands,
+    )? {
+        GpuSampleStatus::Greedy(tok) => Ok(SampleOutcome {
+            token: tok,
+            aborted_loop: None,
+            escaped_loop: prep.escaped_loop,
+        }),
+        GpuSampleStatus::NonFinite => Ok(SampleOutcome {
+            token: greedy_tok,
+            aborted_loop: None,
+            escaped_loop: prep.escaped_loop,
+        }),
+        GpuSampleStatus::Candidates(n) => {
+            if n == 0 {
+                Ok(SampleOutcome {
+                    token: greedy_tok,
+                    aborted_loop: None,
+                    escaped_loop: prep.escaped_loop,
+                })
+            } else {
+                Ok(SampleOutcome {
+                    token: select_token_from_candidates(&mut cands, cfg, rng),
+                    aborted_loop: None,
+                    escaped_loop: prep.escaped_loop,
+                })
+            }
+        }
+        GpuSampleStatus::Overflow => {
+            match batch_idx {
+                None => engine.d_logits.copy_to_host(logits_buf, &engine.stream)?,
+                Some(bi) => {
+                    // Copia solo i 248320 float dello slot `bi` evitando l'intero buffer batch in fallback host
+                    let byte_slice = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            logits_buf.as_mut_ptr() as *mut u8,
+                            std::mem::size_of_val(logits_buf),
+                        )
+                    };
+                    engine.mb_logits.copy_to_host_at(byte_slice, bi * 248320 * 4, &engine.stream)?;
+                }
+            }
+            engine.stream.synchronize()?;
+            if pen_triples.len() <= 1024 && ban_ids.len() <= 256 {
+                // Penalità e ban già applicati in d_logits su GPU: seleziona candidati senza riapplicarli
+                let mut neutral = cfg.clone();
+                neutral.temperature = prep.temp;
+                neutral.repeat_penalty = 1.0;
+                neutral.presence_penalty = 0.0;
+                neutral.frequency_penalty = 0.0;
+                neutral.thinking_budget = None;
+                let mut empty_guard = LoopGuard::default();
+                let mut out = sample_from_logits(logits_buf, greedy_tok, &neutral, &[], 0, &mut empty_guard, rng);
+                out.escaped_loop = prep.escaped_loop;
+                Ok(out)
+            } else {
+                Ok(sample_from_logits(logits_buf, greedy_tok, cfg, history, think_steps, guard, rng))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

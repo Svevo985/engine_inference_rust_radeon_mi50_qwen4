@@ -9,13 +9,14 @@ use json::{json_escape, Json};
 use parser::{
     format_anthropic_nonstream_json, parse_qwen_output, AnthropicSseParser, OutputBlock, StopFilter,
 };
-use prompt::{build_prompt_plan, ApiKind, BuiltPrompt, OwnedSegment, PromptPlan};
+use prompt::{build_prompt_plan, ApiKind, BuiltPrompt, OwnedSegment, PromptPlan, ToolRegistry, VisionEmbedCache};
 use qwen4_core::engine::Qwen4Engine;
 use qwen4_core::prefill::PromptSegment;
 use qwen4_core::tokenizer::BpeTokenizer;
 use qwen4_core::vision::VisionEncoder;
 use qwen4_format::gguf::GgufModel;
-use sampler::{sample_engine_token, LoopGuard, Rng, SamplingConfig};
+use sampler::{sample_engine_token_at, LoopGuard, Rng, SampleOutcome, SamplingConfig};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -227,70 +228,28 @@ struct GenerationJob {
     stops: Vec<String>,
     plan: PromptPlan,
     cancel: Arc<AtomicBool>,
-    stream_conn: Option<Arc<Mutex<TcpStream>>>,
-    stream_last_write: Option<Arc<Mutex<Instant>>>,
+    // Canale asincrono verso il thread HTTP dedicato al socket SSE (evita syscall di rete nel loop GPU)
+    stream_tx: Option<mpsc::Sender<String>>,
     nonstream_reply: Option<mpsc::Sender<(String, String)>>,
     done_tx: mpsc::Sender<()>,
 }
 
-struct SseWriter {
-    conn: Arc<Mutex<TcpStream>>,
+struct SseHandle {
+    tx: mpsc::Sender<String>,
     cancel: Arc<AtomicBool>,
-    last_write: Arc<Mutex<Instant>>,
 }
 
-impl SseWriter {
+impl SseHandle {
     fn write_str(&self, s: &str) -> bool {
         if self.cancel.load(Ordering::Relaxed) || s.is_empty() {
             return !self.cancel.load(Ordering::Relaxed);
         }
-        let Ok(mut guard) = self.conn.lock() else {
+        if self.tx.send(s.to_string()).is_err() {
             self.cancel.store(true, Ordering::Relaxed);
             return false;
-        };
-        if guard.write_all(s.as_bytes()).is_err() || guard.flush().is_err() {
-            self.cancel.store(true, Ordering::Relaxed);
-            return false;
-        }
-        if let Ok(mut lw) = self.last_write.lock() {
-            *lw = Instant::now();
         }
         true
     }
-}
-
-fn spawn_keepalive_thread(
-    conn: Arc<Mutex<TcpStream>>,
-    cancel: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
-    last_write: Arc<Mutex<Instant>>,
-    api: ApiKind,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let ping_payload = if api == ApiKind::AnthropicMessages {
-            "event: ping\ndata: {\"type\":\"ping\"}\n\n"
-        } else {
-            ": ping\n\n"
-        };
-        while !finished.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(400));
-            if finished.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let elapsed = last_write.lock().map(|t| t.elapsed()).unwrap_or_default();
-            if elapsed >= Duration::from_secs(4) {
-                if let Ok(mut guard) = conn.lock() {
-                    if guard.write_all(ping_payload.as_bytes()).is_err() || guard.flush().is_err() {
-                        cancel.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    if let Ok(mut lw) = last_write.lock() {
-                        *lw = Instant::now();
-                    }
-                }
-            }
-        }
-    })
 }
 
 fn format_openai_chunk(content: &str, finish_reason: Option<&str>, model: &str) -> String {
@@ -308,68 +267,216 @@ fn format_openai_chunk(content: &str, finish_reason: Option<&str>, model: &str) 
     }
 }
 
-fn run_text_prefill_with_checkpoints(
+fn snap_end_out_of_image(segs: &[OwnedSegment], pos: usize) -> usize {
+    let mut off = 0usize;
+    for s in segs {
+        let len = match s {
+            OwnedSegment::Tokens(v) => v.len(),
+            OwnedSegment::Image { nx, ny, .. } => nx * ny,
+        };
+        if pos > off && pos < off + len {
+            if matches!(s, OwnedSegment::Image { .. }) {
+                return off + len;
+            }
+            return pos;
+        }
+        off += len;
+    }
+    pos
+}
+
+fn slice_segments<'a>(
+    segs: &'a [OwnedSegment],
+    lo: usize,
+    hi: usize,
+) -> Result<Vec<PromptSegment<'a>>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    for s in segs {
+        let len = match s {
+            OwnedSegment::Tokens(v) => v.len(),
+            OwnedSegment::Image { nx, ny, .. } => nx * ny,
+        };
+        let seg_end = off + len;
+        if seg_end > lo && off < hi {
+            match s {
+                OwnedSegment::Tokens(v) => {
+                    let s_lo = lo.saturating_sub(off);
+                    let s_hi = hi.min(seg_end) - off;
+                    if s_hi > s_lo {
+                        out.push(PromptSegment::Tokens(&v[s_lo..s_hi]));
+                    }
+                }
+                OwnedSegment::Image { embeds, nx, ny } => {
+                    if lo > off || hi < seg_end {
+                        return Err(format!(
+                            "Internal error: cannot slice inside image segment [{}..{}) with [{}..{})",
+                            off, seg_end, lo, hi
+                        )
+                        .into());
+                    }
+                    out.push(PromptSegment::Image {
+                        embeds: embeds.as_slice(),
+                        nx: *nx,
+                        ny: *ny,
+                    });
+                }
+            }
+        }
+        off = seg_end;
+        if off >= hi {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn run_prefill_range_slot(
     engine: &mut Qwen4Engine,
-    cache: &mut PrefixCacheManager,
-    toks: &[i32],
+    slot_id: usize,
+    segs: &[OwnedSegment],
+    mut cursor: usize,
+    target_end: usize,
+    cancel: &AtomicBool,
+) -> Result<(Option<i32>, usize), Box<dyn std::error::Error>> {
+    let mut last_greedy = 0i32;
+    while cursor < target_end {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok((None, cursor));
+        }
+        let step_end = snap_end_out_of_image(segs, (cursor + 4096).min(target_end)).min(target_end);
+        let sub_segs = slice_segments(segs, cursor, step_end)?;
+        last_greedy = engine.prefill_segments_slot(slot_id, &sub_segs, cursor as i32)?;
+        cursor = step_end;
+    }
+    Ok((Some(last_greedy), cursor))
+}
+
+fn compute_checkpoint_splits(
+    cursor: usize,
+    total: usize,
     system_end_tok: Option<usize>,
     stable_end_tok: Option<usize>,
     pre_gen_end_tok: Option<usize>,
-    cancel: &AtomicBool,
-) -> Result<(Option<i32>, usize, HitKind), Box<dyn std::error::Error>> {
-    let (matched_len, _cached_next, hit_kind) = cache.prepare_prefix(engine, toks, true)?;
-    let mut cursor = matched_len;
-    let total = toks.len();
-
-    // Candidate immutable prefix split points inside `(matched_len .. total)`
+) -> Vec<(usize, bool)> {
     let mut splits: Vec<(usize, bool)> = Vec::new();
     if let Some(se) = system_end_tok {
         if se > cursor && se < total && se >= 1024 {
             splits.push((se, true));
         }
     }
-    if let Some(st) = stable_end_tok {
-        if st > cursor && st < total && st.saturating_sub(cursor) >= 256 {
-            if splits.last().map(|&(p, _)| p < st).unwrap_or(true) {
-                splits.push((st, false));
+    let save_stable = match (stable_end_tok, pre_gen_end_tok) {
+        (Some(st), Some(pge)) => pge.saturating_sub(st) >= 8192,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if save_stable {
+        if let Some(st) = stable_end_tok {
+            if st > cursor && st < total && st.saturating_sub(cursor) >= 256 {
+                if splits.last().map(|&(p, _)| p < st).unwrap_or(true) {
+                    splits.push((st, false));
+                }
             }
         }
     }
     if let Some(pge) = pre_gen_end_tok {
-        if pge > cursor && pge < total && pge.saturating_sub(splits.last().map(|&(p, _)| p).unwrap_or(cursor)) >= 256 {
+        if pge > cursor
+            && pge < total
+            && pge.saturating_sub(splits.last().map(|&(p, _)| p).unwrap_or(cursor)) >= 256
+        {
             splits.push((pge, false));
         }
     }
+    splits
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prefill_suffix_with_checkpoints_slot(
+    engine: &mut Qwen4Engine,
+    cache: &mut PrefixCacheManager,
+    slot_id: usize,
+    segs: &[OwnedSegment],
+    cache_keys: &[i32],
+    mut cursor: usize,
+    matched_len: usize,
+    hit_kind: HitKind,
+    system_end_tok: Option<usize>,
+    stable_end_tok: Option<usize>,
+    pre_gen_end_tok: Option<usize>,
+    cancel: &AtomicBool,
+) -> Result<(Option<i32>, usize, HitKind), Box<dyn std::error::Error>> {
+    let total = cache_keys.len();
+    let splits = compute_checkpoint_splits(cursor, total, system_end_tok, stable_end_tok, pre_gen_end_tok);
 
     for (split_pos, pinned) in splits {
-        while cursor < split_pos {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok((None, matched_len, hit_kind));
-            }
-            let step_end = (cursor + 4096).min(split_pos);
-            engine.prefill_tokens(&toks[cursor..step_end], cursor as i32)?;
-            cursor = step_end;
-        }
-        cache.save_current_vram_checkpoint(engine, &toks[..cursor], None, pinned);
-    }
-
-    let mut last_greedy = 0i32;
-    while cursor < total {
-        if cancel.load(Ordering::Relaxed) {
+        let (g_opt, new_cur) = run_prefill_range_slot(engine, slot_id, segs, cursor, split_pos, cancel)?;
+        cursor = new_cur;
+        if g_opt.is_none() {
             return Ok((None, matched_len, hit_kind));
         }
-        let step_end = (cursor + 4096).min(total);
-        last_greedy = engine.prefill_tokens(&toks[cursor..step_end], cursor as i32)?;
-        cursor = step_end;
+        cache.save_slot_checkpoint(engine, slot_id, &cache_keys[..cursor], pinned, false);
     }
 
-    Ok((Some(last_greedy), matched_len, hit_kind))
+    let (last_opt, _) = run_prefill_range_slot(engine, slot_id, segs, cursor, total, cancel)?;
+    Ok((last_opt, matched_len, hit_kind))
+}
+
+struct PrefillingSlot {
+    ready: ReadyJob,
+    slot_id: usize,
+    cursor: usize,
+    total: usize,
+    matched_len: usize,
+    hit_kind: HitKind,
+    t_pre: Instant,
+    splits: Vec<(usize, bool)>,
+    split_idx: usize,
+    last_greedy: i32,
+}
+
+fn step_prefilling_slot(
+    p: &mut PrefillingSlot,
+    engine: &mut Qwen4Engine,
+    cache: &mut PrefixCacheManager,
+    max_chunk: usize,
+) -> Result<Option<bool>, Box<dyn std::error::Error>> {
+    if p.cursor >= p.total {
+        return Ok(Some(true));
+    }
+    let mut target = (p.cursor + max_chunk).min(p.total);
+    if p.split_idx < p.splits.len() && p.splits[p.split_idx].0 <= target {
+        target = p.splits[p.split_idx].0;
+    } else if target < p.total {
+        let snapped = snap_end_out_of_image(&p.ready.segs, target).min(p.total);
+        if snapped > p.cursor {
+            target = snapped;
+        }
+    }
+    let (g_opt, new_cur) = run_prefill_range_slot(
+        engine,
+        p.slot_id,
+        &p.ready.segs,
+        p.cursor,
+        target,
+        &p.ready.cancel,
+    )?;
+    p.cursor = new_cur;
+    let Some(g) = g_opt else {
+        return Ok(None);
+    };
+    p.last_greedy = g;
+    if p.split_idx < p.splits.len() && p.cursor >= p.splits[p.split_idx].0 {
+        let pinned = p.splits[p.split_idx].1;
+        cache.save_slot_checkpoint(engine, p.slot_id, &p.ready.cache_keys[..p.cursor], pinned, false);
+        p.split_idx += 1;
+    }
+    Ok(Some(p.cursor >= p.total))
 }
 
 fn send_job_error(
     api: ApiKind,
     model_name: &str,
-    sse: Option<&SseWriter>,
+    sse: Option<&SseHandle>,
     nonstream_reply: Option<mpsc::Sender<(String, String)>>,
     http_status: &str,
     err_type: &str,
@@ -397,44 +504,101 @@ fn send_job_error(
     }
 }
 
-fn process_gpu_job(
-    job: GenerationJob,
-    engine: &mut Qwen4Engine,
-    vision: Option<&VisionEncoder>,
-    tok: &BpeTokenizer,
-    cache: &mut PrefixCacheManager,
-    logits_host: &mut [f32],
-    rng: &mut Rng,
-) {
-    let im_end_id = *tok.token_to_id.get("<|im_end|>").unwrap_or(&248046);
-    let eot_id = *tok.token_to_id.get("<|endoftext|>").unwrap_or(&248044);
-    let nl_id = tok.encode_plain("\n").into_iter().next().unwrap_or(198);
-    let max_ctx = engine.max_ctx;
+struct ReadyJob {
+    api: ApiKind,
+    model_name: String,
+    msg_id: String,
+    is_stream: bool,
+    max_gen: usize,
+    seed: Option<u64>,
+    sampling: SamplingConfig,
+    stops: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    sse: Option<SseHandle>,
+    nonstream_reply: Option<mpsc::Sender<(String, String)>>,
+    done_tx: mpsc::Sender<()>,
+    segs: Vec<OwnedSegment>,
+    cache_keys: Vec<i32>,
+    prompt_len: usize,
+    has_images: bool,
+    vis_s: f64,
+    vis_hits: usize,
+    vis_misses: usize,
+    enable_thinking: bool,
+    openai_prepend_think: bool,
+    system_end_tok: Option<usize>,
+    stable_end_tok: Option<usize>,
+    pre_gen_end_tok: Option<usize>,
+    tool_registry: ToolRegistry,
+}
 
+struct ActiveSlot {
+    slot_id: usize,
+    api: ApiKind,
+    model_name: String,
+    msg_id: String,
+    is_stream: bool,
+    max_gen: usize,
+    sampling: SamplingConfig,
+    rng: Rng,
+    guard: LoopGuard,
+    history_gen: Vec<i32>,
+    fed_gen: Vec<i32>,
+    cache_keys: Vec<i32>,
+    prompt_len: usize,
+    think_steps: usize,
+    outcome: SampleOutcome,
+    next_tok: i32,
+    pos: i32,
+    step: usize,
+    t_gen: Instant,
+    gen_count: usize,
+    dec: IncrementalUtf8Decoder,
+    stop_filter: StopFilter,
+    anthropic_sse: AnthropicSseParser,
+    tool_registry: ToolRegistry,
+    has_tools_enabled: bool,
+    enable_thinking: bool,
+    raw_text: String,
+    open_think_pending: bool,
+    stream_openai_tool_buffered: bool,
+    finish_reason_str: &'static str,
+    ended_by_eos: bool,
+    decode_err: bool,
+    cancel: Arc<AtomicBool>,
+    sse: Option<SseHandle>,
+    nonstream_reply: Option<mpsc::Sender<(String, String)>>,
+    done_tx: mpsc::Sender<()>,
+}
+
+fn materialize_waiting_job(
+    job: GenerationJob,
+    vision: Option<&VisionEncoder>,
+    vis_cache: &mut VisionEmbedCache,
+    slot_max_ctx: usize,
+) -> Option<ReadyJob> {
     if job.cancel.load(Ordering::Relaxed) {
         let _ = job.done_tx.send(());
-        return;
+        return None;
     }
-
-    let sse = job.stream_conn.map(|c| SseWriter {
-        conn: c,
+    let sse = job.stream_tx.map(|tx| SseHandle {
+        tx,
         cancel: job.cancel.clone(),
-        last_write: job
-            .stream_last_write
-            .unwrap_or_else(|| Arc::new(Mutex::new(Instant::now()))),
     });
     let BuiltPrompt {
         segs,
+        cache_keys,
         has_images,
         vis_s,
+        vis_hits,
+        vis_misses,
         enable_thinking,
         openai_prepend_think,
         system_end_tok,
         stable_end_tok,
         pre_gen_end_tok,
         tool_registry,
-        ..
-    } = match job.plan.materialize(vision) {
+    } = match job.plan.materialize(vision, vis_cache) {
         Ok(b) => b,
         Err(e) => {
             send_job_error(
@@ -447,7 +611,7 @@ fn process_gpu_job(
                 &e,
             );
             let _ = job.done_tx.send(());
-            return;
+            return None;
         }
     };
 
@@ -458,8 +622,8 @@ fn process_gpu_job(
             OwnedSegment::Image { nx, ny, .. } => nx * ny,
         })
         .sum();
-    if prompt_len + 2 > max_ctx {
-        let msg = format!("Prompt length {} exceeds max_ctx {}", prompt_len, max_ctx);
+    if prompt_len + 2 > slot_max_ctx {
+        let msg = format!("Prompt length {} exceeds slot_max_ctx {}", prompt_len, slot_max_ctx);
         send_job_error(
             job.api,
             &job.model_name,
@@ -470,332 +634,230 @@ fn process_gpu_job(
             &msg,
         );
         let _ = job.done_tx.send(());
-        return;
+        return None;
     }
 
-    let max_gen = job.max_tokens.min(max_ctx.saturating_sub(prompt_len));
-    let t_pre = Instant::now();
-    let mut prompt_tokens_flat: Vec<i32> = Vec::new();
-    let mut hit_kind = HitKind::Miss;
-    let mut matched_len = 0usize;
-
-    let greedy_res: Result<Option<i32>, Box<dyn std::error::Error>> =
-        if !has_images && segs.len() == 1 {
-            if let OwnedSegment::Tokens(ref toks) = segs[0] {
-                prompt_tokens_flat = toks.clone();
-                match run_text_prefill_with_checkpoints(
-                    engine,
-                    cache,
-                    toks,
-                    system_end_tok,
-                    stable_end_tok,
-                    pre_gen_end_tok,
-                    &job.cancel,
-                ) {
-                    Ok((g_opt, mlen, hk)) => {
-                        matched_len = mlen;
-                        hit_kind = hk;
-                        Ok(g_opt)
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                unreachable!()
-            }
-        } else {
-            if let Err(e) = cache.prepare_prefix(engine, &[], false) {
-                Err(e)
-            } else {
-                let seg_refs: Vec<PromptSegment> = segs
-                    .iter()
-                    .map(|s| match s {
-                        OwnedSegment::Tokens(v) => PromptSegment::Tokens(v.as_slice()),
-                        OwnedSegment::Image { embeds, nx, ny } => PromptSegment::Image {
-                            embeds: embeds.as_slice(),
-                            nx: *nx,
-                            ny: *ny,
-                        },
-                    })
-                    .collect();
-                engine.prefill_segments(&seg_refs, 0).map(Some)
-            }
-        };
-
-    let greedy0 = match greedy_res {
-        Ok(Some(g)) => g,
-        Ok(None) => {
-            println!("[qwen4-server] WARN: client disconnected during prefill (matched={}, total={})", matched_len, prompt_len);
-            cache.invalidate_live();
-            let _ = engine.reset_state();
-            let _ = job.done_tx.send(());
-            return;
-        }
-        Err(e) => {
-            eprintln!("[qwen4-server] ERR prefill: {}", e);
-            cache.invalidate_live();
-            let _ = engine.reset_state();
-            send_job_error(
-                job.api,
-                &job.model_name,
-                sse.as_ref(),
-                job.nonstream_reply,
-                "500 Internal Server Error",
-                "api_error",
-                &e.to_string(),
-            );
-            let _ = job.done_tx.send(());
-            return;
-        }
-    };
-
-    let pre_s = t_pre.elapsed().as_secs_f64();
-    let delta_tok = prompt_len.saturating_sub(matched_len);
-    println!(
-        "[qwen4-server] {:?} vis={:.3}s | prefill {}/{} tok in {:.3}s ({:.1} eff tok/s, cache={:?}, slots={}, ram={:.0}MB)",
-        job.api,
-        vis_s,
-        delta_tok,
+    let max_gen = job.max_tokens.min(slot_max_ctx.saturating_sub(prompt_len));
+    Some(ReadyJob {
+        api: job.api,
+        model_name: job.model_name,
+        msg_id: job.msg_id,
+        is_stream: job.is_stream,
+        max_gen,
+        seed: job.seed,
+        sampling: job.sampling,
+        stops: job.stops,
+        cancel: job.cancel,
+        sse,
+        nonstream_reply: job.nonstream_reply,
+        done_tx: job.done_tx,
+        segs,
+        cache_keys,
         prompt_len,
-        pre_s,
-        prompt_len as f64 / pre_s.max(1e-6),
-        hit_kind,
-        cache.slot_count(),
-        cache.ram_usage_mb(),
-    );
+        has_images,
+        vis_s,
+        vis_hits,
+        vis_misses,
+        enable_thinking,
+        openai_prepend_think,
+        system_end_tok,
+        stable_end_tok,
+        pre_gen_end_tok,
+        tool_registry,
+    })
+}
 
-    let mut sampling = job.sampling;
-    let mut seed_rng;
-    let active_rng: &mut Rng = if let Some(s) = job.seed {
-        seed_rng = Rng::from_seed(s);
-        &mut seed_rng
-    } else {
-        rng
-    };
-    let mut guard = LoopGuard::default();
-    let mut history_gen: Vec<i32> = Vec::with_capacity(max_gen.min(4096));
-    let mut think_steps = 0usize;
-
-    let mut outcome = match sample_engine_token(
-        engine,
-        greedy0,
-        &sampling,
-        &history_gen,
-        think_steps,
-        &mut guard,
-        active_rng,
-        logits_host,
-    ) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("[qwen4-server] ERR initial sample: {}", e);
-            cache.invalidate_live();
-            let _ = engine.reset_state();
-            send_job_error(
-                job.api,
-                &job.model_name,
-                sse.as_ref(),
-                job.nonstream_reply,
-                "500 Internal Server Error",
-                "api_error",
-                &e.to_string(),
-            );
-            let _ = job.done_tx.send(());
-            return;
-        }
-    };
-
-    let mut next_tok = outcome.token;
-    let mut pos = prompt_len as i32;
-    let t_gen = Instant::now();
-    let mut gen_count = 0usize;
-    let mut dec = IncrementalUtf8Decoder::new();
-    let mut stop_filter = StopFilter::new(job.stops.clone());
-    let has_tools_enabled = !tool_registry.tools.is_empty();
-    let mut anthropic_sse = AnthropicSseParser::new(enable_thinking, has_tools_enabled);
-    let mut raw_text = String::new();
-    let mut open_think_pending = openai_prepend_think;
-    let mut finish_reason_str = "stop";
-    let mut ended_by_eos = false;
-    let stream_openai_tool_buffered = job.is_stream && job.api == ApiKind::OpenAiChat && has_tools_enabled;
-
-    let emit_chunk = |text_chunk: &str, sse_opt: Option<&SseWriter>, a_sse: &mut AnthropicSseParser| -> bool {
-        if text_chunk.is_empty() {
-            return true;
-        }
-        if let Some(w) = sse_opt {
-            if job.api == ApiKind::AnthropicMessages {
-                let events = a_sse.push_delta(text_chunk, &tool_registry);
-                w.write_str(&events)
-            } else if stream_openai_tool_buffered {
-                true
-            } else {
-                w.write_str(&format_openai_chunk(text_chunk, None, &job.model_name))
-            }
-        } else {
+fn emit_chunk_slot(
+    api: ApiKind,
+    model_name: &str,
+    stream_openai_tool_buffered: bool,
+    text_chunk: &str,
+    sse_opt: Option<&SseHandle>,
+    a_sse: &mut AnthropicSseParser,
+    tool_registry: &ToolRegistry,
+) -> bool {
+    if text_chunk.is_empty() {
+        return true;
+    }
+    if let Some(w) = sse_opt {
+        if api == ApiKind::AnthropicMessages {
+            let events = a_sse.push_delta(text_chunk, tool_registry);
+            w.write_str(&events)
+        } else if stream_openai_tool_buffered {
             true
+        } else {
+            w.write_str(&format_openai_chunk(text_chunk, None, model_name))
         }
-    };
+    } else {
+        true
+    }
+}
 
-    for step in 0..max_gen {
-        if job.cancel.load(Ordering::Relaxed) {
-            finish_reason_str = "cancelled";
-            break;
-        }
-        if next_tok == im_end_id || next_tok == eot_id {
-            ended_by_eos = true;
-            break;
-        }
-        if let Some((period, at)) = outcome.aborted_loop {
-            println!("[qwen4-server] WARN: loop aborted cleanly (period={} at gen_tok={})", period, at);
-            finish_reason_str = "length";
-            break;
-        }
-        if let Some(p) = outcome.escaped_loop {
-            println!("[qwen4-server] WARN: loop recovery triggered (period={} at gen_tok={})", p, step);
-        }
-
-        let mut piece = dec.push_and_delta(tok, next_tok);
-        history_gen.push(next_tok);
-        gen_count += 1;
-
-        if next_tok == sampler::THINK_CLOSE_ID || piece.contains("</think>") || next_tok == 248058 {
-            sampling.inside_thinking = false;
-        } else if sampling.inside_thinking {
-            think_steps += 1;
-        }
-
-        if open_think_pending && !piece.is_empty() {
-            open_think_pending = false;
-            if !piece.starts_with("<think>") {
-                piece = format!("<think>{}", piece);
-            }
-        }
-
-        if !piece.is_empty() {
-            let (safe, matched_stop) = stop_filter.push(&piece);
-            if !safe.is_empty() {
-                if !job.is_stream || stream_openai_tool_buffered {
-                    raw_text.push_str(&safe);
-                }
-                if !emit_chunk(&safe, sse.as_ref(), &mut anthropic_sse) {
-                    finish_reason_str = "cancelled";
-                    break;
-                }
-            }
-            if matched_stop.is_some() {
-                finish_reason_str = "stop";
-                break;
-            }
-        }
-
-        // Advance engine KV/SSM on generated token
-        let greedy = match engine.forward_token(next_tok, pos) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("[qwen4-server] ERR forward_token at {}: {}", pos, e);
-                cache.invalidate_live();
-                break;
-            }
-        };
-        pos += 1;
-
-        if step + 1 == max_gen {
-            finish_reason_str = "length";
-            break;
-        }
-
-        if job.api == ApiKind::AnthropicMessages {
-            sampling.inside_thinking = sampling.inside_thinking && anthropic_sse.is_thinking();
-        }
-        outcome = match sample_engine_token(
-            engine,
-            greedy,
-            &sampling,
-            &history_gen,
-            think_steps,
-            &mut guard,
-            active_rng,
-            logits_host,
-        ) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("[qwen4-server] ERR sample: {}", e);
-                cache.invalidate_live();
-                break;
-            }
-        };
-        next_tok = outcome.token;
+/// Emette il token corrente `next_tok` dello slot attivo e verifica le condizioni di stop/EOS/max_gen.
+/// Ritorna `true` se lo slot deve continuare con un altro passo su GPU.
+fn emit_active_step(s: &mut ActiveSlot, tok: &BpeTokenizer, im_end_id: i32, eot_id: i32) -> bool {
+    if s.step >= s.max_gen {
+        s.finish_reason_str = "length";
+        return false;
+    }
+    if s.cancel.load(Ordering::Relaxed) {
+        s.finish_reason_str = "cancelled";
+        return false;
+    }
+    if s.next_tok == im_end_id || s.next_tok == eot_id {
+        s.ended_by_eos = true;
+        return false;
+    }
+    if let Some((period, at)) = s.outcome.aborted_loop {
+        println!("[qwen4-server] WARN: slot {} loop aborted (period={} at gen_tok={})", s.slot_id, period, at);
+        s.finish_reason_str = "length";
+        return false;
+    }
+    if let Some(p) = s.outcome.escaped_loop {
+        println!("[qwen4-server] WARN: slot {} loop recovery (period={} at gen_tok={})", s.slot_id, p, s.step);
     }
 
-    // Flush UTF-8 + StopFilter tail
-    let mut rem = dec.finish(tok);
-    if open_think_pending && !rem.is_empty() && !rem.starts_with("<think>") {
+    let mut piece = s.dec.push_and_delta(tok, s.next_tok);
+    s.history_gen.push(s.next_tok);
+    s.gen_count += 1;
+
+    if s.next_tok == sampler::THINK_CLOSE_ID || piece.contains("</think>") || s.next_tok == 248058 {
+        s.sampling.inside_thinking = false;
+    } else if s.sampling.inside_thinking {
+        s.think_steps += 1;
+    }
+
+    if s.open_think_pending && !piece.is_empty() {
+        s.open_think_pending = false;
+        if !piece.starts_with("<think>") {
+            piece = format!("<think>{}", piece);
+        }
+    }
+
+    if !piece.is_empty() {
+        let (safe, matched_stop) = s.stop_filter.push(&piece);
+        if !safe.is_empty() {
+            if !s.is_stream || s.stream_openai_tool_buffered {
+                s.raw_text.push_str(&safe);
+            }
+            if !emit_chunk_slot(
+                s.api,
+                &s.model_name,
+                s.stream_openai_tool_buffered,
+                &safe,
+                s.sse.as_ref(),
+                &mut s.anthropic_sse,
+                &s.tool_registry,
+            ) {
+                s.finish_reason_str = "cancelled";
+                return false;
+            }
+        }
+        if matched_stop.is_some() {
+            s.finish_reason_str = "stop";
+            return false;
+        }
+    }
+
+    if s.step + 1 >= s.max_gen {
+        s.finish_reason_str = "length";
+        return false;
+    }
+    true
+}
+
+fn finalize_active_slot(
+    mut s: ActiveSlot,
+    engine: &mut Qwen4Engine,
+    cache: &mut PrefixCacheManager,
+    tok: &BpeTokenizer,
+    im_end_id: i32,
+    nl_id: i32,
+) {
+    let mut rem = s.dec.finish(tok);
+    if s.open_think_pending && !rem.is_empty() && !rem.starts_with("<think>") {
         rem = format!("<think>{}", rem);
     }
     if !rem.is_empty() {
-        let (safe, _) = stop_filter.push(&rem);
+        let (safe, _) = s.stop_filter.push(&rem);
         if !safe.is_empty() {
-            raw_text.push_str(&safe);
-            let _ = emit_chunk(&safe, sse.as_ref(), &mut anthropic_sse);
+            s.raw_text.push_str(&safe);
+            let _ = emit_chunk_slot(
+                s.api,
+                &s.model_name,
+                s.stream_openai_tool_buffered,
+                &safe,
+                s.sse.as_ref(),
+                &mut s.anthropic_sse,
+                &s.tool_registry,
+            );
         }
     }
-    let tail = stop_filter.flush();
+    let tail = s.stop_filter.flush();
     if !tail.is_empty() {
-        raw_text.push_str(&tail);
-        let _ = emit_chunk(&tail, sse.as_ref(), &mut anthropic_sse);
+        s.raw_text.push_str(&tail);
+        let _ = emit_chunk_slot(
+            s.api,
+            &s.model_name,
+            s.stream_openai_tool_buffered,
+            &tail,
+            s.sse.as_ref(),
+            &mut s.anthropic_sse,
+            &s.tool_registry,
+        );
     }
 
-    // Update live GPU prefix state (only if generation didn't abort mid-stream cleanly append im_end+nl)
-    if !has_images && finish_reason_str != "cancelled" {
-        let mut live_all = prompt_tokens_flat;
-        live_all.extend_from_slice(&history_gen);
-        if ended_by_eos && next_tok == im_end_id && (pos as usize) + 2 <= max_ctx {
-            if engine.forward_token(im_end_id, pos).is_ok()
-                && engine.forward_token(nl_id, pos + 1).is_ok()
-            {
+    if !s.decode_err && s.finish_reason_str != "cancelled" {
+        let mut live_all = s.cache_keys;
+        live_all.extend_from_slice(&s.fed_gen);
+        if s.ended_by_eos && s.next_tok == im_end_id && (s.pos as usize) + 2 <= engine.slot_max_ctx {
+            if engine.forward_token_slot(s.slot_id, im_end_id, s.pos).is_ok() {
                 live_all.push(im_end_id);
-                live_all.push(nl_id);
+                s.pos += 1;
+                if engine.forward_token_slot(s.slot_id, nl_id, s.pos).is_ok() {
+                    live_all.push(nl_id);
+                    s.pos += 1;
+                }
             }
         }
-        if engine.rope_pos as usize == live_all.len() {
-            cache.set_live(live_all, None, true);
+        let rp = engine.slot_rope_pos(s.slot_id);
+        if s.pos as usize == live_all.len() && rp > 0 {
+            cache.release_slot(s.slot_id, Some(live_all), rp);
         } else {
-            cache.invalidate_live();
+            cache.release_slot(s.slot_id, None, 0);
         }
-    } else if finish_reason_str == "cancelled" {
-        // State is partial/incomplete: save text prefix if valid so next turn still hits prompt prefix!
-        cache.invalidate_live();
     } else {
-        cache.invalidate_live();
+        cache.release_slot(s.slot_id, None, 0);
     }
 
-    let gen_s = t_gen.elapsed().as_secs_f64();
+    let gen_s = s.t_gen.elapsed().as_secs_f64();
     println!(
-        "[qwen4-server] decode {} tok in {:.3}s ({:.1} tok/s, reason={})",
-        gen_count,
+        "[qwen4-server] slot={} decode {} tok in {:.3}s ({:.1} tok/s, reason={})",
+        s.slot_id,
+        s.gen_count,
         gen_s,
-        gen_count as f64 / gen_s.max(1e-6),
-        finish_reason_str
+        s.gen_count as f64 / gen_s.max(1e-6),
+        s.finish_reason_str
     );
 
-    if let Some(ref w) = sse {
-        if !job.cancel.load(Ordering::Relaxed) {
-            if job.api == ApiKind::AnthropicMessages {
-                let end_blocks = anthropic_sse.finish(&tool_registry);
-                let stop_r = if anthropic_sse.has_tool_use {
+    if let Some(ref w) = s.sse {
+        if !s.cancel.load(Ordering::Relaxed) {
+            if s.api == ApiKind::AnthropicMessages {
+                let end_blocks = s.anthropic_sse.finish(&s.tool_registry);
+                let stop_r = if s.anthropic_sse.has_tool_use {
                     "tool_use"
-                } else if finish_reason_str == "length" {
+                } else if s.finish_reason_str == "length" {
                     "max_tokens"
                 } else {
                     "end_turn"
                 };
                 let final_sse = format!(
                     "{}event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":{}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
-                    end_blocks, stop_r, gen_count.max(1)
+                    end_blocks, stop_r, s.gen_count.max(1)
                 );
                 let _ = w.write_str(&final_sse);
-            } else if stream_openai_tool_buffered {
-                let blocks = parse_qwen_output(&raw_text, enable_thinking, &tool_registry);
+            } else if s.stream_openai_tool_buffered {
+                let blocks = parse_qwen_output(&s.raw_text, s.enable_thinking, &s.tool_registry);
                 let mut reasoning = Vec::new();
                 let mut texts = Vec::new();
                 let mut tcs = Vec::new();
@@ -810,13 +872,13 @@ fn process_gpu_job(
                 if !r_str.is_empty() {
                     let _ = w.write_str(&format!(
                         "data: {{\"id\":\"chatcmpl-mi50\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}}}}]}}\n\n",
-                        json_escape(&job.model_name),
+                        json_escape(&s.model_name),
                         json_escape(&r_str)
                     ));
                 }
                 let c_str = texts.join("\n");
                 if !c_str.is_empty() {
-                    let _ = w.write_str(&format_openai_chunk(&c_str, None, &job.model_name));
+                    let _ = w.write_str(&format_openai_chunk(&c_str, None, &s.model_name));
                 }
                 if !tcs.is_empty() {
                     let items: Vec<String> = tcs
@@ -834,39 +896,39 @@ fn process_gpu_job(
                         .collect();
                     let _ = w.write_str(&format!(
                         "data: {{\"id\":\"chatcmpl-mi50\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}}}}]}}\n\n",
-                        json_escape(&job.model_name),
+                        json_escape(&s.model_name),
                         items.join(",")
                     ));
-                    let _ = w.write_str(&format_openai_chunk("", Some("tool_calls"), &job.model_name));
+                    let _ = w.write_str(&format_openai_chunk("", Some("tool_calls"), &s.model_name));
                 } else {
-                    let _ = w.write_str(&format_openai_chunk("", Some(finish_reason_str), &job.model_name));
+                    let _ = w.write_str(&format_openai_chunk("", Some(s.finish_reason_str), &s.model_name));
                 }
             } else {
-                let _ = w.write_str(&format_openai_chunk("", Some(finish_reason_str), &job.model_name));
+                let _ = w.write_str(&format_openai_chunk("", Some(s.finish_reason_str), &s.model_name));
             }
         }
-    } else if let Some(tx) = job.nonstream_reply {
-        if job.api == ApiKind::AnthropicMessages {
-            let blocks = parse_qwen_output(&raw_text, enable_thinking, &tool_registry);
+    } else if let Some(tx) = s.nonstream_reply {
+        if s.api == ApiKind::AnthropicMessages {
+            let blocks = parse_qwen_output(&s.raw_text, s.enable_thinking, &s.tool_registry);
             let has_tu = blocks.iter().any(|b| matches!(b, OutputBlock::ToolUse(_)));
             let stop_r = if has_tu {
                 "tool_use"
-            } else if finish_reason_str == "length" {
+            } else if s.finish_reason_str == "length" {
                 "max_tokens"
             } else {
                 "end_turn"
             };
             let body = format_anthropic_nonstream_json(
-                &job.msg_id,
-                &job.model_name,
+                &s.msg_id,
+                &s.model_name,
                 &blocks,
                 stop_r,
-                prompt_len,
-                gen_count.max(1),
+                s.prompt_len,
+                s.gen_count.max(1),
             );
             let _ = tx.send(("200 OK".to_string(), body));
-        } else if has_tools_enabled {
-            let blocks = parse_qwen_output(&raw_text, enable_thinking, &tool_registry);
+        } else if s.has_tools_enabled {
+            let blocks = parse_qwen_output(&s.raw_text, s.enable_thinking, &s.tool_registry);
             let mut reasoning = Vec::new();
             let mut texts = Vec::new();
             let mut tcs = Vec::new();
@@ -879,7 +941,7 @@ fn process_gpu_job(
             }
             let r_str = reasoning.join("\n");
             let c_str = texts.join("\n");
-            let fr = if !tcs.is_empty() { "tool_calls" } else { finish_reason_str };
+            let fr = if !tcs.is_empty() { "tool_calls" } else { s.finish_reason_str };
             let tc_json = if tcs.is_empty() {
                 String::new()
             } else {
@@ -903,31 +965,688 @@ fn process_gpu_job(
             };
             let body = format!(
                 "{{\"id\":\"chatcmpl-mi50\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"{}{}}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-                json_escape(&job.model_name),
+                json_escape(&s.model_name),
                 json_escape(&c_str),
                 rc_field,
                 tc_json,
                 fr,
-                prompt_len,
-                gen_count,
-                prompt_len + gen_count
+                s.prompt_len,
+                s.gen_count,
+                s.prompt_len + s.gen_count
             );
             let _ = tx.send(("200 OK".to_string(), body));
         } else {
             let body = format!(
                 "{{\"id\":\"chatcmpl-mi50\",\"object\":\"chat.completion\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-                json_escape(&job.model_name),
-                json_escape(&raw_text),
-                finish_reason_str,
-                prompt_len,
-                gen_count,
-                prompt_len + gen_count
+                json_escape(&s.model_name),
+                json_escape(&s.raw_text),
+                s.finish_reason_str,
+                s.prompt_len,
+                s.gen_count,
+                s.prompt_len + s.gen_count
             );
             let _ = tx.send(("200 OK".to_string(), body));
         }
     }
 
-    let _ = job.done_tx.send(());
+    drop(s.sse);
+    let _ = s.done_tx.send(());
+}
+
+fn longest_common_prefix_len(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_prefill_to_active(
+    r: ReadyJob,
+    slot_id: usize,
+    greedy0: i32,
+    matched_len: usize,
+    hit_kind: HitKind,
+    t_pre: Instant,
+    active: &mut Vec<ActiveSlot>,
+    engine: &mut Qwen4Engine,
+    cache: &mut PrefixCacheManager,
+    tok: &BpeTokenizer,
+    logits_host: &mut [f32],
+    rng: &mut Rng,
+    im_end_id: i32,
+    eot_id: i32,
+    nl_id: i32,
+) {
+    let pre_s = t_pre.elapsed().as_secs_f64();
+    let delta_tok = r.prompt_len.saturating_sub(matched_len);
+    let img_tag = if r.has_images {
+        format!(" [img hit={} miss={}]", r.vis_hits, r.vis_misses)
+    } else {
+        String::new()
+    };
+    println!(
+        "[qwen4-server] slot={} {:?} vis={:.3}s | prefill {}/{} tok in {:.3}s ({:.1} eff tok/s, cache={:?}, slots={}, ram={:.0}MB){}",
+        slot_id,
+        r.api,
+        r.vis_s,
+        delta_tok,
+        r.prompt_len,
+        pre_s,
+        r.prompt_len as f64 / pre_s.max(1e-6),
+        hit_kind,
+        cache.slot_count(),
+        cache.ram_usage_mb(),
+        img_tag,
+    );
+
+    let mut slot_rng = if let Some(sd) = r.seed {
+        Rng::from_seed(sd)
+    } else {
+        let next_sd = ((rng.next_f32() * 1e9) as u64).wrapping_add((slot_id as u64) * 7919 + 1);
+        Rng::from_seed(next_sd)
+    };
+    let mut guard = LoopGuard::default();
+    let history_gen = Vec::with_capacity(r.max_gen.min(4096));
+    let fed_gen = Vec::with_capacity(r.max_gen.min(4096));
+
+    let outcome = match sample_engine_token_at(
+        engine,
+        None,
+        greedy0,
+        &r.sampling,
+        &history_gen,
+        0,
+        &mut guard,
+        &mut slot_rng,
+        logits_host,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("[qwen4-server] ERR initial sample slot={}: {}", slot_id, e);
+            cache.release_slot(slot_id, None, 0);
+            let _ = engine.reset_slot(slot_id);
+            send_job_error(
+                r.api,
+                &r.model_name,
+                r.sse.as_ref(),
+                r.nonstream_reply,
+                "500 Internal Server Error",
+                "api_error",
+                &e.to_string(),
+            );
+            let _ = r.done_tx.send(());
+            return;
+        }
+    };
+
+    let next_tok = outcome.token;
+    let has_tools_enabled = !r.tool_registry.tools.is_empty();
+    let stream_openai_tool_buffered = r.is_stream && r.api == ApiKind::OpenAiChat && has_tools_enabled;
+    let mut slot_obj = ActiveSlot {
+        slot_id,
+        api: r.api,
+        model_name: r.model_name,
+        msg_id: r.msg_id,
+        is_stream: r.is_stream,
+        max_gen: r.max_gen,
+        sampling: r.sampling,
+        rng: slot_rng,
+        guard,
+        history_gen,
+        fed_gen,
+        cache_keys: r.cache_keys,
+        prompt_len: r.prompt_len,
+        think_steps: 0,
+        outcome,
+        next_tok,
+        pos: r.prompt_len as i32,
+        step: 0,
+        t_gen: Instant::now(),
+        gen_count: 0,
+        dec: IncrementalUtf8Decoder::new(),
+        stop_filter: StopFilter::new(r.stops),
+        anthropic_sse: AnthropicSseParser::new(r.enable_thinking, has_tools_enabled),
+        tool_registry: r.tool_registry,
+        has_tools_enabled,
+        enable_thinking: r.enable_thinking,
+        raw_text: String::new(),
+        open_think_pending: r.openai_prepend_think,
+        stream_openai_tool_buffered,
+        finish_reason_str: "stop",
+        ended_by_eos: false,
+        decode_err: false,
+        cancel: r.cancel,
+        sse: r.sse,
+        nonstream_reply: r.nonstream_reply,
+        done_tx: r.done_tx,
+    };
+
+    // Emette immediatamente il primo token (TTFT minimo per streaming/burst)
+    if !emit_active_step(&mut slot_obj, tok, im_end_id, eot_id) {
+        finalize_active_slot(slot_obj, engine, cache, tok, im_end_id, nl_id);
+    } else {
+        active.push(slot_obj);
+    }
+}
+
+/// Ammette fino a `cap` job in attesa su slot GPU liberi, coalescendo eventuali prefissi comuni condivisi
+/// del burst (1 prefill su `s0` + `clone_slot_prefix_d2d` su `s1..sK`) per abbattere il TTFT multi-agente.
+#[allow(clippy::too_many_arguments)]
+fn admit_ready_jobs(
+    waiting: &mut VecDeque<GenerationJob>,
+    active: &mut Vec<ActiveSlot>,
+    prefilling: &mut Vec<PrefillingSlot>,
+    parallel: usize,
+    engine: &mut Qwen4Engine,
+    vision: Option<&VisionEncoder>,
+    vis_cache: &mut VisionEmbedCache,
+    tok: &BpeTokenizer,
+    cache: &mut PrefixCacheManager,
+    logits_host: &mut [f32],
+    rng: &mut Rng,
+    im_end_id: i32,
+    eot_id: i32,
+    nl_id: i32,
+) {
+    const PREFILL_SLICE: usize = 256;
+    let cap = parallel.saturating_sub(active.len() + prefilling.len());
+    if cap == 0 || waiting.is_empty() {
+        return;
+    }
+
+    let mut ready = Vec::with_capacity(cap);
+    while ready.len() < cap {
+        let Some(job) = waiting.pop_front() else {
+            break;
+        };
+        if let Some(r) = materialize_waiting_job(job, vision, vis_cache, engine.slot_max_ctx) {
+            ready.push(r);
+        }
+    }
+    if ready.is_empty() {
+        return;
+    }
+
+    // Se ci sono >= 2 job nel burst con prefisso comune >= 128 token, prepariamo prima tale prefisso su `s0`
+    // e lo cloniamo D2D (<2ms) sugli altri job del gruppo prima di eseguire i suffissi individuali.
+    let mut clone_base: Option<(usize, Vec<i32>)> = None;
+    let mut prefilled_cursors = vec![(0usize, HitKind::Miss); ready.len()];
+    let mut assigned_slots = vec![None::<usize>; ready.len()];
+
+    if ready.len() >= 2 {
+        let mut group_indices = vec![0usize];
+        let mut min_lcp = ready[0].cache_keys.len().saturating_sub(1);
+        for idx in 1..ready.len() {
+            let lcp = longest_common_prefix_len(&ready[0].cache_keys, &ready[idx].cache_keys)
+                .min(ready[idx].cache_keys.len().saturating_sub(1));
+            if lcp >= 128 {
+                min_lcp = min_lcp.min(lcp);
+                group_indices.push(idx);
+            }
+        }
+        // Evita tagli dentro segmenti immagine
+        if group_indices.len() >= 2 && min_lcp >= 128 {
+            let mut safe_lcp = min_lcp;
+            while safe_lcp >= 128 && slice_segments(&ready[0].segs, 0, safe_lcp).is_err() {
+                safe_lcp = snap_end_out_of_image(&ready[0].segs, safe_lcp.saturating_sub(1));
+                if safe_lcp >= min_lcp {
+                    safe_lcp = 0;
+                    break;
+                }
+            }
+            if safe_lcp >= 128 {
+                if let Some(s0) = cache.alloc_free_slot(&ready[0].cache_keys) {
+                    assigned_slots[0] = Some(s0);
+                    let mut prep_len = safe_lcp;
+                    let prep_res = cache.prepare_slot_prefix(engine, s0, &ready[0].cache_keys[..=safe_lcp]);
+                    if let Ok((mlen, hk)) = prep_res {
+                        let mut cur = mlen.min(safe_lcp);
+                        if cur < safe_lcp {
+                            if let Ok((Some(_), new_c)) = run_prefill_range_slot(
+                                engine,
+                                s0,
+                                &ready[0].segs,
+                                cur,
+                                safe_lcp,
+                                &ready[0].cancel,
+                            ) {
+                                cur = new_c;
+                            }
+                        }
+                        if cur == safe_lcp {
+                            let rp = engine.slot_rope_pos(s0);
+                            let common_vec = ready[0].cache_keys[..safe_lcp].to_vec();
+                            let pinned = ready[0].system_end_tok == Some(safe_lcp);
+                            cache.save_slot_checkpoint(engine, s0, &common_vec, pinned, false);
+                            cache.set_slot_live(s0, common_vec.clone(), rp);
+                            prefilled_cursors[0] = (safe_lcp, hk);
+                            clone_base = Some((s0, common_vec));
+                            for &gi in &group_indices[1..] {
+                                if let Some(sj) = cache.alloc_free_slot(&ready[gi].cache_keys) {
+                                    if engine.clone_slot_prefix_d2d(s0, sj, prep_len).is_ok() {
+                                        let rp_j = engine.slot_rope_pos(sj);
+                                        cache.set_slot_live(sj, ready[0].cache_keys[..safe_lcp].to_vec(), rp_j);
+                                        assigned_slots[gi] = Some(sj);
+                                        prefilled_cursors[gi] = (safe_lcp, HitKind::LiveVramPrefix);
+                                    } else {
+                                        cache.release_slot(sj, None, 0);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = &mut prep_len;
+                    }
+                }
+            }
+        }
+    }
+    let _ = clone_base;
+
+    for (idx, r) in ready.into_iter().enumerate() {
+        let t_pre = Instant::now();
+        let slot_id = match assigned_slots[idx] {
+            Some(s) => s,
+            None => match cache.alloc_free_slot(&r.cache_keys) {
+                Some(s) => s,
+                None => {
+                    let _ = r.done_tx.send(());
+                    continue;
+                }
+            },
+        };
+
+        let (start_cur, matched_len, hit_kind) = if assigned_slots[idx].is_some() && prefilled_cursors[idx].0 > 0 {
+            let (cur, hk) = prefilled_cursors[idx];
+            (cur, cur, hk)
+        } else {
+            match cache.prepare_slot_prefix(engine, slot_id, &r.cache_keys) {
+                Ok((mlen, hk)) => (mlen, mlen, hk),
+                Err(e) => {
+                    eprintln!("[qwen4-server] ERR prepare_slot_prefix slot={}: {}", slot_id, e);
+                    cache.release_slot(slot_id, None, 0);
+                    let _ = engine.reset_slot(slot_id);
+                    send_job_error(
+                        r.api,
+                        &r.model_name,
+                        r.sse.as_ref(),
+                        r.nonstream_reply,
+                        "500 Internal Server Error",
+                        "api_error",
+                        &e.to_string(),
+                    );
+                    let _ = r.done_tx.send(());
+                    continue;
+                }
+            }
+        };
+
+        let suffix_pages = ((r.prompt_len.saturating_sub(start_cur) + 255) / 256).max(1);
+        let _ = cache.ensure_free_pages(engine, suffix_pages, Some(slot_id));
+
+        if !active.is_empty() && r.prompt_len.saturating_sub(start_cur) > PREFILL_SLICE {
+            let splits = compute_checkpoint_splits(
+                start_cur,
+                r.cache_keys.len(),
+                r.system_end_tok,
+                r.stable_end_tok,
+                r.pre_gen_end_tok,
+            );
+            let total = r.cache_keys.len();
+            let mut ps = PrefillingSlot {
+                ready: r,
+                slot_id,
+                cursor: start_cur,
+                total,
+                matched_len,
+                hit_kind,
+                t_pre,
+                splits,
+                split_idx: 0,
+                last_greedy: 0,
+            };
+            match step_prefilling_slot(&mut ps, engine, cache, PREFILL_SLICE) {
+                Ok(Some(true)) => {
+                    finish_prefill_to_active(
+                        ps.ready,
+                        ps.slot_id,
+                        ps.last_greedy,
+                        ps.matched_len,
+                        ps.hit_kind,
+                        ps.t_pre,
+                        active,
+                        engine,
+                        cache,
+                        tok,
+                        logits_host,
+                        rng,
+                        im_end_id,
+                        eot_id,
+                        nl_id,
+                    );
+                }
+                Ok(Some(false)) => {
+                    prefilling.push(ps);
+                }
+                Ok(None) => {
+                    println!(
+                        "[qwen4-server] WARN: slot={} client disconnected during chunked prefill (matched={}, total={})",
+                        ps.slot_id, ps.matched_len, ps.ready.prompt_len
+                    );
+                    cache.release_slot(ps.slot_id, None, 0);
+                    let _ = engine.reset_slot(ps.slot_id);
+                    let _ = ps.ready.done_tx.send(());
+                }
+                Err(e) => {
+                    eprintln!("[qwen4-server] ERR chunked prefill slot={}: {}", ps.slot_id, e);
+                    cache.release_slot(ps.slot_id, None, 0);
+                    let _ = engine.reset_slot(ps.slot_id);
+                    send_job_error(
+                        ps.ready.api,
+                        &ps.ready.model_name,
+                        ps.ready.sse.as_ref(),
+                        ps.ready.nonstream_reply,
+                        "500 Internal Server Error",
+                        "api_error",
+                        &e.to_string(),
+                    );
+                    let _ = ps.ready.done_tx.send(());
+                }
+            }
+            continue;
+        }
+
+        let greedy_res = run_prefill_suffix_with_checkpoints_slot(
+            engine,
+            cache,
+            slot_id,
+            &r.segs,
+            &r.cache_keys,
+            start_cur,
+            matched_len,
+            hit_kind,
+            r.system_end_tok,
+            r.stable_end_tok,
+            r.pre_gen_end_tok,
+            &r.cancel,
+        );
+
+        let greedy0 = match greedy_res {
+            Ok((Some(g), _, _)) => g,
+            Ok((None, mlen, _)) => {
+                println!(
+                    "[qwen4-server] WARN: slot={} client disconnected during prefill (matched={}, total={})",
+                    slot_id, mlen, r.prompt_len
+                );
+                cache.release_slot(slot_id, None, 0);
+                let _ = engine.reset_slot(slot_id);
+                let _ = r.done_tx.send(());
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[qwen4-server] ERR prefill slot={}: {}", slot_id, e);
+                cache.release_slot(slot_id, None, 0);
+                let _ = engine.reset_slot(slot_id);
+                send_job_error(
+                    r.api,
+                    &r.model_name,
+                    r.sse.as_ref(),
+                    r.nonstream_reply,
+                    "500 Internal Server Error",
+                    "api_error",
+                    &e.to_string(),
+                );
+                let _ = r.done_tx.send(());
+                continue;
+            }
+        };
+
+        finish_prefill_to_active(
+            r,
+            slot_id,
+            greedy0,
+            matched_len,
+            hit_kind,
+            t_pre,
+            active,
+            engine,
+            cache,
+            tok,
+            logits_host,
+            rng,
+            im_end_id,
+            eot_id,
+            nl_id,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_scheduler(
+    job_rx: mpsc::Receiver<GenerationJob>,
+    engine: &mut Qwen4Engine,
+    vision: Option<&VisionEncoder>,
+    vis_cache: &mut VisionEmbedCache,
+    tok: &BpeTokenizer,
+    cache: &mut PrefixCacheManager,
+    logits_host: &mut [f32],
+    rng: &mut Rng,
+    parallel: usize,
+) {
+    let im_end_id = *tok.token_to_id.get("<|im_end|>").unwrap_or(&248046);
+    let eot_id = *tok.token_to_id.get("<|endoftext|>").unwrap_or(&248044);
+    let nl_id = tok.encode_plain("\n").into_iter().next().unwrap_or(198);
+
+    let mut waiting: VecDeque<GenerationJob> = VecDeque::new();
+    let mut active: Vec<ActiveSlot> = Vec::with_capacity(parallel);
+    let mut prefilling: Vec<PrefillingSlot> = Vec::with_capacity(parallel);
+    let mut decode_steps_since_prefill: usize = 0;
+
+    loop {
+        if active.is_empty() && prefilling.is_empty() && waiting.is_empty() {
+            match job_rx.recv() {
+                Ok(first) => {
+                    waiting.push_back(first);
+                    // Micro-coalescing (max 2ms) per raggruppare burst multi-agente concorrenti prima del prefill
+                    if parallel > 1 {
+                        let deadline = Instant::now() + Duration::from_millis(2);
+                        while waiting.len() < parallel {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match job_rx.recv_timeout(rem) {
+                                Ok(more) => waiting.push_back(more),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        } else {
+            while let Ok(more) = job_rx.try_recv() {
+                waiting.push_back(more);
+            }
+        }
+
+        if !waiting.is_empty() && active.len() + prefilling.len() < parallel {
+            admit_ready_jobs(
+                &mut waiting,
+                &mut active,
+                &mut prefilling,
+                parallel,
+                engine,
+                vision,
+                vis_cache,
+                tok,
+                cache,
+                logits_host,
+                rng,
+                im_end_id,
+                eot_id,
+                nl_id,
+            );
+        }
+
+        // T09.3: Chunked Prefill Interleaving (1 slice da 256 tok ogni 3 step decode attivi)
+        if !prefilling.is_empty() && (active.is_empty() || decode_steps_since_prefill >= 3) {
+            let done_opt = step_prefilling_slot(&mut prefilling[0], engine, cache, 256);
+            decode_steps_since_prefill = 0;
+            match done_opt {
+                Ok(Some(true)) => {
+                    let ps = prefilling.remove(0);
+                    finish_prefill_to_active(
+                        ps.ready,
+                        ps.slot_id,
+                        ps.last_greedy,
+                        ps.matched_len,
+                        ps.hit_kind,
+                        ps.t_pre,
+                        &mut active,
+                        engine,
+                        cache,
+                        tok,
+                        logits_host,
+                        rng,
+                        im_end_id,
+                        eot_id,
+                        nl_id,
+                    );
+                }
+                Ok(Some(false)) => {}
+                Ok(None) => {
+                    let ps = prefilling.remove(0);
+                    println!(
+                        "[qwen4-server] WARN: slot={} client disconnected during chunked prefill (matched={}, total={})",
+                        ps.slot_id, ps.matched_len, ps.ready.prompt_len
+                    );
+                    cache.release_slot(ps.slot_id, None, 0);
+                    let _ = engine.reset_slot(ps.slot_id);
+                    let _ = ps.ready.done_tx.send(());
+                }
+                Err(e) => {
+                    let ps = prefilling.remove(0);
+                    eprintln!("[qwen4-server] ERR chunked prefill slot={}: {}", ps.slot_id, e);
+                    cache.release_slot(ps.slot_id, None, 0);
+                    let _ = engine.reset_slot(ps.slot_id);
+                    send_job_error(
+                        ps.ready.api,
+                        &ps.ready.model_name,
+                        ps.ready.sse.as_ref(),
+                        ps.ready.nonstream_reply,
+                        "500 Internal Server Error",
+                        "api_error",
+                        &e.to_string(),
+                    );
+                    let _ = ps.ready.done_tx.send(());
+                }
+            }
+        }
+
+        if active.is_empty() {
+            continue;
+        }
+        if engine.free_pages_count() < active.len() {
+            let _ = cache.ensure_free_pages(engine, active.len(), None);
+        }
+        decode_steps_since_prefill += 1;
+
+        // Passo di decode sincrono su tutti gli slot attivi (M=1 single-slot HIP Graph o M>=2 batched HIP Graph)
+        if active.len() == 1 {
+            let s = &mut active[0];
+            let mut keep = true;
+            match engine.forward_token_slot(s.slot_id, s.next_tok, s.pos) {
+                Ok(greedy) => {
+                    s.fed_gen.push(s.next_tok);
+                    s.pos += 1;
+                    s.step += 1;
+                    if s.api == ApiKind::AnthropicMessages {
+                        s.sampling.inside_thinking = s.sampling.inside_thinking && s.anthropic_sse.is_thinking();
+                    }
+                    match sample_engine_token_at(
+                        engine,
+                        None,
+                        greedy,
+                        &s.sampling,
+                        &s.history_gen,
+                        s.think_steps,
+                        &mut s.guard,
+                        &mut s.rng,
+                        logits_host,
+                    ) {
+                        Ok(o) => {
+                            s.outcome = o;
+                            s.next_tok = s.outcome.token;
+                            keep = emit_active_step(s, tok, im_end_id, eot_id);
+                        }
+                        Err(e) => {
+                            eprintln!("[qwen4-server] ERR sample slot={}: {}", s.slot_id, e);
+                            s.decode_err = true;
+                            keep = false;
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[qwen4-server] ERR forward_token slot={} at {}: {}", s.slot_id, s.pos, e);
+                    s.decode_err = true;
+                    keep = false;
+                }
+            }
+            if !keep {
+                let s = active.remove(0);
+                finalize_active_slot(s, engine, cache, tok, im_end_id, nl_id);
+            }
+        } else {
+            let steps: Vec<(usize, i32, i32)> = active.iter().map(|s| (s.slot_id, s.next_tok, s.pos)).collect();
+            match engine.forward_decode_batch(&steps) {
+                Ok(greedies) => {
+                    let mut finished_rev = Vec::new();
+                    for (bi, s) in active.iter_mut().enumerate() {
+                        s.fed_gen.push(s.next_tok);
+                        s.pos += 1;
+                        s.step += 1;
+                        if s.api == ApiKind::AnthropicMessages {
+                            s.sampling.inside_thinking = s.sampling.inside_thinking && s.anthropic_sse.is_thinking();
+                        }
+                        match sample_engine_token_at(
+                            engine,
+                            Some(bi),
+                            greedies[bi],
+                            &s.sampling,
+                            &s.history_gen,
+                            s.think_steps,
+                            &mut s.guard,
+                            &mut s.rng,
+                            logits_host,
+                        ) {
+                            Ok(o) => {
+                                s.outcome = o;
+                                s.next_tok = s.outcome.token;
+                                if !emit_active_step(s, tok, im_end_id, eot_id) {
+                                    finished_rev.push(bi);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[qwen4-server] ERR batch sample slot={}: {}", s.slot_id, e);
+                                s.decode_err = true;
+                                finished_rev.push(bi);
+                            }
+                        }
+                    }
+                    for bi in finished_rev.into_iter().rev() {
+                        let s = active.remove(bi);
+                        finalize_active_slot(s, engine, cache, tok, im_end_id, nl_id);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[qwen4-server] ERR forward_decode_batch: {}", e);
+                    let draining: Vec<ActiveSlot> = active.drain(..).collect();
+                    for mut s in draining {
+                        s.decode_err = true;
+                        finalize_active_slot(s, engine, cache, tok, im_end_id, nl_id);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn parse_stops(req_json: &Json) -> Vec<String> {
@@ -951,6 +1670,8 @@ fn handle_client(
     mut conn: TcpStream,
     tok: Arc<BpeTokenizer>,
     max_ctx: usize,
+    slot_max_ctx: usize,
+    parallel: usize,
     has_vision: bool,
     defaults: &ServerDefaults,
     job_tx: &mpsc::Sender<GenerationJob>,
@@ -975,8 +1696,8 @@ fn handle_client(
             &mut conn,
             "200 OK",
             &format!(
-                "{{\"status\":\"ok\",\"engine\":\"mi50-qwen4-rs-q5\",\"anthropic_native\":true,\"openai_compatible\":true,\"max_ctx\":{},\"vision\":{},\"queue_depth\":{}}}",
-                max_ctx, has_vision, q
+                "{{\"status\":\"ok\",\"engine\":\"mi50-qwen4-rs-q5\",\"anthropic_native\":true,\"openai_compatible\":true,\"max_ctx\":{},\"slot_max_ctx\":{},\"parallel\":{},\"vision\":{},\"queue_depth\":{}}}",
+                max_ctx, slot_max_ctx, parallel, has_vision, q
             ),
         );
         return;
@@ -1120,16 +1841,41 @@ fn handle_client(
             return;
         }
 
-        let conn_arc = Arc::new(Mutex::new(conn));
-        let finished = Arc::new(AtomicBool::new(false));
-        let last_write = Arc::new(Mutex::new(Instant::now()));
-        let ping_handle = spawn_keepalive_thread(
-            conn_arc.clone(),
-            cancel.clone(),
-            finished.clone(),
-            last_write.clone(),
-            api,
-        );
+        let (sse_tx, sse_rx) = mpsc::channel::<String>();
+        let cancel_w = cancel.clone();
+        let sse_writer_handle = thread::spawn(move || {
+            let ping_payload = if api == ApiKind::AnthropicMessages {
+                "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+            } else {
+                ": ping\n\n"
+            };
+            let mut last_write = Instant::now();
+            let mut conn = conn;
+            loop {
+                if cancel_w.load(Ordering::Relaxed) {
+                    break;
+                }
+                match sse_rx.recv_timeout(Duration::from_millis(400)) {
+                    Ok(msg) => {
+                        if conn.write_all(msg.as_bytes()).is_err() || conn.flush().is_err() {
+                            cancel_w.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        last_write = Instant::now();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if last_write.elapsed() >= Duration::from_secs(4) {
+                            if conn.write_all(ping_payload.as_bytes()).is_err() || conn.flush().is_err() {
+                                cancel_w.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            last_write = Instant::now();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
 
         let job = GenerationJob {
             api,
@@ -1142,21 +1888,19 @@ fn handle_client(
             stops,
             plan,
             cancel: cancel.clone(),
-            stream_conn: Some(conn_arc),
-            stream_last_write: Some(last_write),
+            stream_tx: Some(sse_tx),
             nonstream_reply: None,
             done_tx,
         };
         if job_tx.send(job).is_err() {
-            finished.store(true, Ordering::Relaxed);
-            let _ = ping_handle.join();
+            cancel.store(true, Ordering::Relaxed);
+            let _ = sse_writer_handle.join();
             active_jobs.fetch_sub(1, Ordering::Relaxed);
             return;
         }
 
         let _ = done_rx.recv();
-        finished.store(true, Ordering::Relaxed);
-        let _ = ping_handle.join();
+        let _ = sse_writer_handle.join();
     } else {
         let (reply_tx, reply_rx) = mpsc::channel();
         let job = GenerationJob {
@@ -1170,8 +1914,7 @@ fn handle_client(
             stops,
             plan,
             cancel,
-            stream_conn: None,
-            stream_last_write: None,
+            stream_tx: None,
             nonstream_reply: Some(reply_tx),
             done_tx,
         };
@@ -1198,6 +1941,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let max_ctx: usize = get_arg("--max-ctx").and_then(|s| s.parse().ok()).unwrap_or(262_144);
+    let parallel: usize = get_arg("--parallel")
+        .or_else(|| get_arg("-np"))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+        .clamp(1, 8);
     let port: u16 = get_arg("--port").and_then(|s| s.parse().ok()).unwrap_or(8085);
     let host = get_arg("--host").unwrap_or_else(|| "0.0.0.0".to_string());
     let gguf_path = PathBuf::from(get_arg("--gguf").unwrap_or_else(|| DEFAULT_GGUF.to_string()));
@@ -1224,21 +1972,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!(
-        "[qwen4-server] Loading GGUF={} | MI50Q={} | Vision={} | max_ctx={} | ram_cache={}MB (MTP=OFF)...",
+        "[qwen4-server] Loading GGUF={} | MI50Q={} | Vision={} | max_ctx={} | parallel={} | ram_cache={}MB...",
         gguf_path.display(),
         mi50_path.display(),
         mmproj_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "OFF".into()),
         max_ctx,
+        parallel,
         ram_cache_mb
     );
 
     let t0 = Instant::now();
     let gguf = Box::leak(Box::new(GgufModel::open(&gguf_path)?));
     let tok = Arc::new(BpeTokenizer::from_gguf(gguf));
-    let mut engine = Qwen4Engine::load(gguf, &mi50_path, max_ctx)?;
+    let mut engine = Qwen4Engine::load_with_slots(gguf, &mi50_path, max_ctx, parallel)?;
+    let slot_max_ctx = engine.slot_max_ctx;
     if let Ok((free_b, total_b)) = mi50_hal::mem_info() {
         println!(
-            "[qwen4-server] VRAM after LLM: used={:.2} GiB / {:.2} GiB (free={:.2} GiB)",
+            "[qwen4-server] VRAM after LLM (parallel={}, slot_max_ctx={}): used={:.2} GiB / {:.2} GiB (free={:.2} GiB)",
+            parallel,
+            slot_max_ctx,
             (total_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0),
             total_b as f64 / (1024.0 * 1024.0 * 1024.0),
             free_b as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -1266,7 +2018,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let active_jobs = Arc::new(AtomicUsize::new(0));
     let bind_addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&bind_addr)?;
-    println!("[qwen4-server] In ascolto su http://{} (OpenAI + Anthropic native + 4s ping)", bind_addr);
+    println!(
+        "[qwen4-server] In ascolto su http://{} (parallel={}, slot_max_ctx={}, OpenAI + Anthropic + 4s ping)",
+        bind_addr, parallel, slot_max_ctx
+    );
 
     let tok_http = tok.clone();
     thread::spawn(move || {
@@ -1279,25 +2034,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tx_c = job_tx.clone();
             let act_c = active_jobs.clone();
             thread::spawn(move || {
-                handle_client(conn, tok_c, max_ctx, has_vision, &def_c, &tx_c, &act_c);
+                handle_client(conn, tok_c, max_ctx, slot_max_ctx, parallel, has_vision, &def_c, &tx_c, &act_c);
             });
         }
     });
 
-    // Run GPU execution loop exclusively on the main thread (keeps `!Send` HIP handles pinned safely)
-    let mut cache = PrefixCacheManager::new(ram_cache_mb * 1024 * 1024, 16);
+    let mut cache = PrefixCacheManager::with_slots(ram_cache_mb * 1024 * 1024, 24, parallel);
+    let mut vis_cache = VisionEmbedCache::new(24);
     let mut logits_host = vec![0.0f32; 248_320];
     let mut rng = Rng::new();
-    while let Ok(job) = job_rx.recv() {
-        process_gpu_job(
-            job,
-            &mut engine,
-            vision.as_ref(),
-            &tok,
-            &mut cache,
-            &mut logits_host,
-            &mut rng,
-        );
-    }
+    run_gpu_scheduler(
+        job_rx,
+        &mut engine,
+        vision.as_ref(),
+        &mut vis_cache,
+        &tok,
+        &mut cache,
+        &mut logits_host,
+        &mut rng,
+        parallel,
+    );
     Ok(())
 }
