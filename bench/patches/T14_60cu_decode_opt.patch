@@ -1,0 +1,162 @@
+diff --git a/crates/mi50-hal/kernels/seq_hybrid.hip b/crates/mi50-hal/kernels/seq_hybrid.hip
+index 8328a51..415a529 100644
+--- a/crates/mi50-hal/kernels/seq_hybrid.hip
++++ b/crates/mi50-hal/kernels/seq_hybrid.hip
+@@ -2024,3 +2024,144 @@ void qsa_flash_decode_dense_1step_g(
+     int gb = h * 8 + (tid >> 5);
+     quantize_q8_32lanes_seq(out_v, tid & 31, out_qs + gb * 8, out_ds + gb);
+ }
++
++
++// T14: Fused GDN Conv+State Step Q8 con uint4 coalesced M_row loads/stores (4x meno transazioni VMEM, idx4<<3 fixed)
++extern "C" __global__ __launch_bounds__(512, 2)
++void gdn_conv_and_state_step_q8_g_v2(
++    const float* __restrict__ qkv_12288,
++    const float* __restrict__ ba_64,
++    const float* __restrict__ conv1d_w,
++    const float* __restrict__ dt_bias,
++    const float* __restrict__ ssm_a,
++    float*       __restrict__ conv_hist,
++    const int*   __restrict__ state,
++    const float* __restrict__ ssm_norm,
++    half*        __restrict__ state_m,
++    int*         __restrict__ out_qs,
++    half2*       __restrict__ out_ds
++) {
++    __shared__ float s_q[128];
++    __shared__ float s_k[128];
++    __shared__ float s_v[128];
++    __shared__ float s_oval[128];
++    __shared__ float s_wq[2];
++    __shared__ float s_wk[2];
++    __shared__ float s_w[4];
++
++    int h = blockIdx.x;
++    int hk = h & 15;
++    int tid = threadIdx.x;
++    int hist_pos = state[1];
++    int p1 = (hist_pos + 2) % 3, p2 = (hist_pos + 1) % 3;
++
++    float y_val = 0.0f;
++    if (tid < 128) {
++        int ch = hk * 128 + tid;
++        float x = qkv_12288[ch];
++        float c0 = conv_hist[p2 * 8192 + ch], c1 = conv_hist[p1 * 8192 + ch];
++        if (h < 16) conv_hist[hist_pos * 8192 + ch] = x;
++        y_val = fast_silu(conv1d_w[ch * 4 + 1] * c0 + conv1d_w[ch * 4 + 2] * c1 + conv1d_w[ch * 4 + 3] * x);
++        float ss = wave64_sum_dpp_seq(y_val * y_val);
++        if ((tid & 63) == 0) s_wq[tid >> 6] = ss;
++    } else if (tid < 256) {
++        int i = tid - 128;
++        int ch = 2048 + hk * 128 + i;
++        float x = qkv_12288[ch];
++        float c0 = conv_hist[p2 * 8192 + ch], c1 = conv_hist[p1 * 8192 + ch];
++        if (h < 16) conv_hist[hist_pos * 8192 + ch] = x;
++        y_val = fast_silu(conv1d_w[ch * 4 + 1] * c0 + conv1d_w[ch * 4 + 2] * c1 + conv1d_w[ch * 4 + 3] * x);
++        float ss = wave64_sum_dpp_seq(y_val * y_val);
++        if ((i & 63) == 0) s_wk[i >> 6] = ss;
++    } else if (tid < 384) {
++        int i = tid - 256;
++        int ch = 4096 + h * 128 + i;
++        float x = qkv_12288[ch];
++        float c0 = conv_hist[p2 * 8192 + ch], c1 = conv_hist[p1 * 8192 + ch];
++        conv_hist[hist_pos * 8192 + ch] = x;
++        s_v[i] = fast_silu(conv1d_w[ch * 4 + 1] * c0 + conv1d_w[ch * 4 + 2] * c1 + conv1d_w[ch * 4 + 3] * x);
++    }
++    __syncthreads();
++
++    if (tid < 128) {
++        s_q[tid] = y_val * rsqrtf(s_wq[0] + s_wq[1] + 1e-6f);
++    } else if (tid < 256) {
++        s_k[tid - 128] = y_val * rsqrtf(s_wk[0] + s_wk[1] + 1e-6f);
++    }
++    __syncthreads();
++
++    int j = tid >> 2;
++    int q_col = tid & 3;
++    float beta  = fast_sigmoid(ba_64[h]);
++    float sp    = log1pf(__expf(ba_64[32 + h] + dt_bias[h]));
++    float decay = __expf(ssm_a[h] * sp);
++    float vj    = s_v[j];
++
++    uint4* M_row4 = (uint4*)(state_m + ((size_t)h * 128 + j) * 128);
++    uint4 m_reg[4];
++    float mk = 0.0f;
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        int idx4 = q_col + (i << 2);
++        uint4 u = M_row4[idx4];
++        const half2* h2 = (const half2*)&u;
++        const float2* sk2 = (const float2*)(s_k + (idx4 << 3));
++        half2 out_h2[4];
++        #pragma unroll
++        for (int c = 0; c < 4; ++c) {
++            float2 mv = __half22float2(h2[c]);
++            mv.x *= decay; mv.y *= decay;
++            out_h2[c] = __float22half2_rn(mv);
++            float2 kv = sk2[c];
++            mk += mv.x * kv.x + mv.y * kv.y;
++        }
++        m_reg[i] = *(const uint4*)out_h2;
++    }
++    mk += __shfl_xor(mk, 1, 64);
++    mk += __shfl_xor(mk, 2, 64);
++
++    float delta = (vj - mk) * beta;
++    float mq = 0.0f;
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        int idx4 = q_col + (i << 2);
++        uint4 u = m_reg[i];
++        const half2* h2 = (const half2*)&u;
++        const float2* sk2 = (const float2*)(s_k + (idx4 << 3));
++        const float2* sq2 = (const float2*)(s_q + (idx4 << 3));
++        half2 out_h2[4];
++        #pragma unroll
++        for (int c = 0; c < 4; ++c) {
++            float2 mv = __half22float2(h2[c]);
++            float2 kv = sk2[c];
++            float2 qv = sq2[c];
++            mv.x += delta * kv.x;
++            mv.y += delta * kv.y;
++            out_h2[c] = __float22half2_rn(mv);
++            mq += mv.x * qv.x + mv.y * qv.y;
++        }
++        M_row4[idx4] = *(const uint4*)out_h2;
++    }
++    mq += __shfl_xor(mq, 1, 64);
++    mq += __shfl_xor(mq, 2, 64);
++
++    if (q_col == 0) {
++        s_oval[j] = mq * 0.0883883476f;
++    }
++    __syncthreads();
++
++    if (tid < 128) {
++        float o_val = s_oval[tid];
++        float wsum = wave64_sum_dpp_seq(o_val * o_val);
++        if ((tid & 63) == 0) s_w[tid >> 6] = wsum;
++    }
++    __syncthreads();
++
++    if (tid < 128) {
++        float rms_inv = rsqrtf((s_w[0] + s_w[1]) / 128.0f + 1e-6f);
++        float z_val = qkv_12288[8192 + h * 128 + tid];
++        float out_v = (s_oval[tid] * rms_inv * ssm_norm[tid]) * fast_sigmoid(z_val);
++        int gb = h * 4 + (tid >> 5);
++        quantize_q8_32lanes_seq(out_v, tid & 31, out_qs + gb * 8, out_ds + gb);
++    }
++}
+diff --git a/crates/qwen4-core/src/engine.rs b/crates/qwen4-core/src/engine.rs
+index f681cf3..12e825a 100644
+--- a/crates/qwen4-core/src/engine.rs
++++ b/crates/qwen4-core/src/engine.rs
+@@ -399,7 +399,7 @@ impl<'a> Qwen4Engine<'a> {
+         let fn_qsa_attn_split_g = mod_seq.get_function("qsa_flash_decode_split_g")?;
+         let fn_qsa_attn_reduce_g = mod_seq.get_function("qsa_flash_decode_reduce_g")?;
+         let fn_gdn_step_q8 = mod_seq.get_function("gdn_state_step_q8")?;
+-        let fn_gdn_step_q8_64 = mod_seq.get_function("gdn_conv_and_state_step_q8_g")?;
++        let fn_gdn_step_q8_64 = mod_seq.get_function("gdn_conv_and_state_step_q8_g_v2")?;
+         let fn_gdn_update_s4 = mod_seq.get_function("gdn_state_update_s4")?;
+         let fn_gdn_norm_q8_s4 = mod_seq.get_function("gdn_out_norm_q8_s4")?;
+         let fn_qsa_attn_reduce_q8_g = mod_seq.get_function("qsa_flash_decode_reduce_q8_g")?;

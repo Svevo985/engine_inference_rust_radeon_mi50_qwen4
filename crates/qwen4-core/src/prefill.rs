@@ -167,7 +167,7 @@ impl PrefillContext {
         let fn_gdn_conv_hist_bg_batch = mod_pt.get_function("gdn_conv_hist_beta_gate_batch")?;
         let fn_gdn_step_q8_batch = mod_pt.get_function("gdn_state_step_q8_batch")?;
         let fn_gdn_state_update_batch = mod_pt.get_function("gdn_state_update_batch")?;
-        let fn_gdn_state_update_v2_batch = mod_pt.get_function("gdn_state_update_batch_v2")?;
+        let fn_gdn_state_update_v2_batch = mod_pt.get_function("gdn_state_update_batch_v3")?;
         let fn_gdn_out_norm_q8_batch = mod_pt.get_function("gdn_out_norm_q8_batch")?;
         let fn_qsa_rope_batch = mod_pt.get_function("qsa_qkv_rope_store_batch")?;
         let fn_qsa_idx_q_batch = mod_pt.get_function("qsa_indexer_q_prep_batch")?;
@@ -182,10 +182,10 @@ impl PrefillContext {
         let fn_qsa_idx_select_mask_batch = mod_pt.get_function("qsa_indexer_select_top2048_mask_batch")?;
         let fn_qsa_attn_split_batch = mod_pt.get_function("qsa_flash_prefill_split_batch")?;
         let fn_qsa_attn_gqa8_tile_batch = mod_pt.get_function("qsa_flash_prefill_gqa8_tile_batch")?;
-        let fn_qsa_attn_gqa8_tile4_batch = mod_pt.get_function("qsa_flash_prefill_gqa8_tile4_batch")?;
+        let fn_qsa_attn_gqa8_tile4_batch = mod_pt.get_function("qsa_flash_prefill_gqa8_tile8_batch")?;
         let fn_qsa_attn_gqa8_1pass_batch = mod_pt.get_function("qsa_flash_prefill_gqa8_1pass_batch")?;
         let fn_qsa_attn_gqa8_4tok_sparse_batch = mod_pt.get_function("qsa_flash_prefill_gqa8_4tok_sparse_batch")?;
-        let fn_qsa_attn_dense_2tok_batch = mod_pt.get_function("qsa_flash_prefill_dense_2tok_batch")?;
+        let fn_qsa_attn_dense_2tok_batch = mod_pt.get_function("qsa_flash_prefill_dense_4tok_paged_batch")?;
         let fn_qsa_attn_dense_4tok_batch = mod_pt.get_function("qsa_flash_prefill_dense_4tok_batch")?;
         let fn_qsa_attn_reduce_batch = mod_pt.get_function("qsa_flash_prefill_reduce_q8_batch")?;
         let fn_qsa_attn_reduce4_batch = mod_pt.get_function("qsa_flash_prefill_reduce4_q8_batch")?;
@@ -823,7 +823,7 @@ pub fn prefill_segments_slot_impl(
                             let (mut psqs, mut psds) = (pt.b_ssm_qs.ptr, pt.b_ssm_ds.ptr);
                             if cur_pos + b_i32 - 1 < 2048 {
                                 let t4_fl = prof_mark();
-                                let gz_2 = ((chunk_len + 1) / 2) as u32;
+                                let gz_2 = ((chunk_len + 3) / 4) as u32;
                                 pt.fn_qsa_attn_dense_2tok_batch.launch((2, 8, gz_2), (512, 1, 1), 0, &engine.stream, &mut [
                                     &mut pq as *mut _ as *mut c_void, &mut pkc as *mut _ as *mut c_void,
                                     &mut pvc as *mut _ as *mut c_void, &mut sp as *mut _ as *mut c_void,
@@ -864,7 +864,7 @@ pub fn prefill_segments_slot_impl(
                                     if let Some(ts) = t4_sel { let _ = engine.stream.synchronize(); let d = ts.elapsed().as_secs_f64() * 1000.0; t_prof[5] += d; qsa_sub[3] += d; }
                                 }
                                 let t4_fl = prof_mark();
-                                pt.fn_qsa_attn_gqa8_tile4_batch.launch((2, 4, chunk_len as u32), (512, 1, 1), 0, &engine.stream, &mut [
+                                pt.fn_qsa_attn_gqa8_tile4_batch.launch((2, 8, chunk_len as u32), (512, 1, 1), 0, &engine.stream, &mut [
                                     &mut pq as *mut _ as *mut c_void, &mut pkc as *mut _ as *mut c_void,
                                     &mut pvc as *mut _ as *mut c_void, &mut psel as *mut _ as *mut c_void,
                                     &mut sp as *mut _ as *mut c_void,
@@ -872,7 +872,7 @@ pub fn prefill_segments_slot_impl(
                                     &mut pacc as *mut _ as *mut c_void,
                                     &mut ppt as *mut _ as *mut c_void,
                                 ])?;
-                                pt.fn_qsa_attn_reduce4_batch.launch((16, chunk_len as u32, 1), (256, 1, 1), 0, &engine.stream, &mut [
+                                pt.fn_qsa_attn_reduce_batch.launch((16, chunk_len as u32, 1), (256, 1, 1), 0, &engine.stream, &mut [
                                     &mut pm as *mut _ as *mut c_void, &mut pl as *mut _ as *mut c_void,
                                     &mut pacc as *mut _ as *mut c_void, &mut pg as *mut _ as *mut c_void,
                                     &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,

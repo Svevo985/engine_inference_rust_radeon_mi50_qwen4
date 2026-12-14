@@ -3282,3 +3282,825 @@ void qsa_flash_decode_dense_1step_mb(
     int gb = bi * 128 + h * 8 + (tid >> 5);
     quantize_q8_32lanes_mb(out_v, tid & 31, out_qs_b + gb * 8, out_ds_b + gb);
 }
+
+// ============================================================================
+// T12.3: Prompt-Lookup Speculative Decoding (PLD) K=3 (B=4 sequential on 1 slot)
+// ============================================================================
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void ple_inject_layer1_seq4(
+    const float*  __restrict__ ple_key_batch,    // [4, 8192]
+    const float*  __restrict__ ple_val_batch,    // [4, 2048]
+    const float*  __restrict__ norm_key_w,       // [8192]
+    const float*  __restrict__ norm_qry_w,       // [8192]
+    const float*  __restrict__ norm_conv_w,      // [8192]
+    const half*   __restrict__ conv1d_w,         // [8192, 4]
+    float* const* __restrict__ conv_hist_ptrs,   // [n_slots]
+    const int*    __restrict__ slot_ids,         // [4] (all == slot_id)
+    const int*    __restrict__ step_states,      // [4, 9]
+    float*        __restrict__ res_hc_batch,     // [4, 8192]
+    float*        __restrict__ out_part256,      // [4, 4, 256]
+    float*        __restrict__ snap_ple_hist_3   // [3, 9 * 8192]
+) {
+    __shared__ float s_red[256];
+    int tid = threadIdx.x;
+    int slot_id = slot_ids[0];
+    float* conv_hist = conv_hist_ptrs[slot_id];
+
+    for (int b = 0; b < 4; ++b) {
+        int hist_pos = step_states[b * 9 + 2];
+        const float* ple_key_f32 = ple_key_batch + (size_t)b * 8192;
+        const float* ple_val_f32 = ple_val_batch + (size_t)b * 2048;
+        float* res_hc = res_hc_batch + (size_t)b * 8192;
+        float* p_bi = out_part256 + (size_t)b * 1024;
+
+        float gates[4];
+        for (int c = 0; c < 4; ++c) {
+            const float* kc = ple_key_f32 + c * 2048;
+            const float* qc = res_hc + c * 2048;
+            float sk = 0.0f, sq = 0.0f;
+            for (int i = tid; i < 2048; i += 256) {
+                sk += kc[i] * kc[i];
+                sq += qc[i] * qc[i];
+            }
+            s_red[tid] = sk; __syncthreads();
+            if (tid < 128) s_red[tid] += s_red[tid + 128]; __syncthreads();
+            if (tid < 64)  s_red[tid] += s_red[tid + 64];  __syncthreads();
+            if (tid < 32)  s_red[tid] += s_red[tid + 32];  __syncthreads();
+            if (tid < 16)  s_red[tid] += s_red[tid + 16];  __syncthreads();
+            if (tid < 8)   s_red[tid] += s_red[tid + 8];   __syncthreads();
+            if (tid < 4)   s_red[tid] += s_red[tid + 4];   __syncthreads();
+            if (tid < 2)   s_red[tid] += s_red[tid + 2];   __syncthreads();
+            if (tid == 0)  s_red[0]   += s_red[1];         __syncthreads();
+            float rk = rsqrtf(s_red[0] / 2048.0f + 1e-6f); __syncthreads();
+
+            s_red[tid] = sq; __syncthreads();
+            if (tid < 128) s_red[tid] += s_red[tid + 128]; __syncthreads();
+            if (tid < 64)  s_red[tid] += s_red[tid + 64];  __syncthreads();
+            if (tid < 32)  s_red[tid] += s_red[tid + 32];  __syncthreads();
+            if (tid < 16)  s_red[tid] += s_red[tid + 16];  __syncthreads();
+            if (tid < 8)   s_red[tid] += s_red[tid + 8];   __syncthreads();
+            if (tid < 4)   s_red[tid] += s_red[tid + 4];   __syncthreads();
+            if (tid < 2)   s_red[tid] += s_red[tid + 2];   __syncthreads();
+            if (tid == 0)  s_red[0]   += s_red[1];         __syncthreads();
+            float rq = rsqrtf(s_red[0] / 2048.0f + 1e-6f); __syncthreads();
+
+            float dot = 0.0f;
+            for (int i = tid; i < 2048; i += 256) {
+                float kn = kc[i] * rk * norm_key_w[c * 2048 + i];
+                float qn = qc[i] * rq * norm_qry_w[c * 2048 + i];
+                dot += kn * qn;
+            }
+            s_red[tid] = dot; __syncthreads();
+            if (tid < 128) s_red[tid] += s_red[tid + 128]; __syncthreads();
+            if (tid < 64)  s_red[tid] += s_red[tid + 64];  __syncthreads();
+            if (tid < 32)  s_red[tid] += s_red[tid + 32];  __syncthreads();
+            if (tid < 16)  s_red[tid] += s_red[tid + 16];  __syncthreads();
+            if (tid < 8)   s_red[tid] += s_red[tid + 8];   __syncthreads();
+            if (tid < 4)   s_red[tid] += s_red[tid + 4];   __syncthreads();
+            if (tid < 2)   s_red[tid] += s_red[tid + 2];   __syncthreads();
+            if (tid == 0)  s_red[0]   += s_red[1];         __syncthreads();
+
+            float sc = s_red[0] * 0.0220970869f; __syncthreads();
+            float sgn = (sc > 0.0f) ? 1.0f : ((sc < 0.0f) ? -1.0f : 0.0f);
+            gates[c] = fast_sigmoid_mb(sgn * sqrtf(fmaxf(fabsf(sc), 1e-6f)));
+        }
+
+        for (int c = 0; c < 4; ++c) {
+            float g = gates[c];
+            float sg = 0.0f;
+            for (int i = tid; i < 2048; i += 256) {
+                float gv = ple_val_f32[i] * g;
+                sg += gv * gv;
+            }
+            s_red[tid] = sg; __syncthreads();
+            if (tid < 128) s_red[tid] += s_red[tid + 128]; __syncthreads();
+            if (tid < 64)  s_red[tid] += s_red[tid + 64];  __syncthreads();
+            if (tid < 32)  s_red[tid] += s_red[tid + 32];  __syncthreads();
+            if (tid < 16)  s_red[tid] += s_red[tid + 16];  __syncthreads();
+            if (tid < 8)   s_red[tid] += s_red[tid + 8];   __syncthreads();
+            if (tid < 4)   s_red[tid] += s_red[tid + 4];   __syncthreads();
+            if (tid < 2)   s_red[tid] += s_red[tid + 2];   __syncthreads();
+            if (tid == 0)  s_red[0]   += s_red[1];         __syncthreads();
+            float rconv = rsqrtf(s_red[0] / 2048.0f + 1e-6f); __syncthreads();
+
+            int h_m9 = (hist_pos + 0) % 9;
+            int h_m6 = (hist_pos + 3) % 9;
+            int h_m3 = (hist_pos + 6) % 9;
+            float sq_new = 0.0f;
+            for (int i = tid; i < 2048; i += 256) {
+                int u = c * 2048 + i;
+                float gv = ple_val_f32[i] * g;
+                float x_cur = gv * rconv * norm_conv_w[u];
+                float x9 = conv_hist[h_m9 * 8192 + u];
+                float x6 = conv_hist[h_m6 * 8192 + u];
+                float x3 = conv_hist[h_m3 * 8192 + u];
+                conv_hist[h_m9 * 8192 + u] = x_cur;
+                const half* wp = conv1d_w + u * 4;
+                float cv = fast_silu_mb(
+                    __half2float(wp[0]) * x9 +
+                    __half2float(wp[1]) * x6 +
+                    __half2float(wp[2]) * x3 +
+                    __half2float(wp[3]) * x_cur
+                );
+                float nv = res_hc[u] + gv + cv;
+                res_hc[u] = nv;
+                sq_new += nv * nv;
+            }
+            p_bi[c * 256 + tid] = sq_new;
+        }
+        if (b < 3) {
+            float* sn = snap_ple_hist_3 + (size_t)b * (9 * 8192);
+            for (int k = tid; k < 9 * 8192; k += 256) {
+                sn[k] = conv_hist[k];
+            }
+        }
+    }
+}
+
+// Grid: (32, 1, 1), Block: (512, 1, 1) -> 4 step causali sequenziali sullo stesso slot con snapshot m=0,1,2
+extern "C" __global__ __launch_bounds__(512, 1)
+void gdn_conv_and_state_step_q8_seq4(
+    const float*  __restrict__ qkv_batch,      // [4, 12288]
+    const float*  __restrict__ ba_batch,       // [4, 64]
+    const float*  __restrict__ conv_w,         // [4 * 8192]
+    const float*  __restrict__ ssm_dt,         // [32]
+    const float*  __restrict__ ssm_a,          // [32]
+    float* const* __restrict__ conv_hist_ptrs, // [n_slots]
+    const float*  __restrict__ ssm_norm,       // [128]
+    half* const*  __restrict__ m_ptrs,         // [n_slots]
+    const int*    __restrict__ slot_ids,       // [4]
+    const int*    __restrict__ step_states,    // [4, 9]
+    int*          __restrict__ out_qs_batch,   // [4, 128 * 8]
+    half2*        __restrict__ out_ds_batch,   // [4, 128]
+    half*         __restrict__ snap_m_3,       // [3, 32 * 128 * 128]
+    float*        __restrict__ snap_conv_3     // [3, 3 * 8192]
+) {
+    __shared__ float s_k[128];
+    __shared__ float s_q[128];
+    __shared__ float s_v[128];
+    __shared__ float s_oval[128];
+    __shared__ float s_w[4];
+    __shared__ float s_beta;
+    __shared__ float s_decay;
+
+    int h = blockIdx.x;
+    int tid = threadIdx.x;
+    int hk = h & 15;
+    int slot_id = slot_ids[0];
+
+    float* conv_hist = conv_hist_ptrs[slot_id];
+    half* state_m = m_ptrs[slot_id];
+
+    int hist_pos0 = step_states[0 * 9 + 1];
+    int p1_0 = (hist_pos0 + 2) % 3;
+    int p2_0 = (hist_pos0 + 1) % 3;
+
+    int ch_conv = 0;
+    float c0_reg = 0.0f, c1_reg = 0.0f;
+    if (tid < 128) {
+        ch_conv = hk * 128 + tid;
+        c0_reg = conv_hist[p2_0 * 8192 + ch_conv];
+        c1_reg = conv_hist[p1_0 * 8192 + ch_conv];
+    } else if (tid < 256) {
+        ch_conv = 2048 + hk * 128 + (tid - 128);
+        c0_reg = conv_hist[p2_0 * 8192 + ch_conv];
+        c1_reg = conv_hist[p1_0 * 8192 + ch_conv];
+    } else if (tid < 384) {
+        ch_conv = 4096 + h * 128 + (tid - 256);
+        c0_reg = conv_hist[p2_0 * 8192 + ch_conv];
+        c1_reg = conv_hist[p1_0 * 8192 + ch_conv];
+    }
+
+    int j = tid >> 2;
+    int q_col = tid & 3;
+    int col_base = q_col * 16;
+    half2* M_row2 = (half2*)(state_m + ((size_t)h * 128 + j) * 128) + col_base;
+
+    for (int bi = 0; bi < 4; ++bi) {
+        int hist_pos = step_states[bi * 9 + 1];
+        int p1 = (hist_pos + 2) % 3;
+        int p2 = (hist_pos + 1) % 3;
+        const float* qkv_raw = qkv_batch + (size_t)bi * 12288;
+        const float* ba_raw  = ba_batch + (size_t)bi * 64;
+
+        float x_cur = 0.0f;
+        if (tid < 128) {
+            x_cur = qkv_raw[ch_conv];
+            if (h < 16) conv_hist[hist_pos * 8192 + ch_conv] = x_cur;
+            float y = fast_silu_mb(conv_w[ch_conv * 4 + 1] * c0_reg + conv_w[ch_conv * 4 + 2] * c1_reg + conv_w[ch_conv * 4 + 3] * x_cur);
+            float ss = wave64_sum_dpp_mb(y * y);
+            if ((tid & 63) == 0) s_w[tid >> 6] = ss;
+            s_q[tid] = y;
+        } else if (tid < 256) {
+            int i = tid - 128;
+            x_cur = qkv_raw[ch_conv];
+            if (h < 16) conv_hist[hist_pos * 8192 + ch_conv] = x_cur;
+            float y = fast_silu_mb(conv_w[ch_conv * 4 + 1] * c0_reg + conv_w[ch_conv * 4 + 2] * c1_reg + conv_w[ch_conv * 4 + 3] * x_cur);
+            float ss = wave64_sum_dpp_mb(y * y);
+            if ((tid & 63) == 0) s_w[tid >> 6] = ss;
+            s_k[i] = y;
+        } else if (tid < 384) {
+            int i = tid - 256;
+            x_cur = qkv_raw[ch_conv];
+            conv_hist[hist_pos * 8192 + ch_conv] = x_cur;
+            s_v[i] = fast_silu_mb(conv_w[ch_conv * 4 + 1] * c0_reg + conv_w[ch_conv * 4 + 2] * c1_reg + conv_w[ch_conv * 4 + 3] * x_cur);
+        } else if (tid == 384) {
+            s_beta = fast_sigmoid_mb(ba_raw[h]);
+            s_decay = __expf(softplus_stable_mb(ba_raw[32 + h] + ssm_dt[h]) * ssm_a[h]);
+        }
+        __syncthreads();
+
+        if (bi < 3) {
+            float* sn_c = snap_conv_3 + (size_t)bi * (3 * 8192);
+            if ((tid < 256 && h < 16) || (tid >= 256 && tid < 384)) {
+                sn_c[p2 * 8192 + ch_conv] = c0_reg;
+                sn_c[p1 * 8192 + ch_conv] = c1_reg;
+                sn_c[hist_pos * 8192 + ch_conv] = x_cur;
+            }
+        }
+        c0_reg = c1_reg;
+        c1_reg = x_cur;
+
+        if (tid < 128) {
+            s_q[tid] *= rsqrtf(s_w[0] + s_w[1] + 1e-6f);
+        } else if (tid < 256) {
+            s_k[tid - 128] *= rsqrtf(s_w[2] + s_w[3] + 1e-6f);
+        }
+        __syncthreads();
+
+        float decay = s_decay;
+        float beta  = s_beta;
+        float vj    = s_v[j];
+        const float2* sk2 = (const float2*)s_k + col_base;
+        const float2* sq2 = (const float2*)s_q + col_base;
+
+        float mk = 0.0f;
+        #pragma unroll 2
+        for (int i = 0; i < 16; ++i) {
+            float2 mv = __half22float2(M_row2[i]);
+            mv.x *= decay; mv.y *= decay;
+            float2 kv = sk2[i];
+            mk += mv.x * kv.x + mv.y * kv.y;
+        }
+        mk += __shfl_xor(mk, 1, 64);
+        mk += __shfl_xor(mk, 2, 64);
+
+        float delta = (vj - mk) * beta;
+        float mq = 0.0f;
+        half2* sn_m_row2 = (bi < 3) ? ((half2*)(snap_m_3 + (size_t)bi * (32 * 128 * 128) + ((size_t)h * 128 + j) * 128) + col_base) : nullptr;
+        #pragma unroll 2
+        for (int i = 0; i < 16; ++i) {
+            float2 mv = __half22float2(M_row2[i]);
+            mv.x *= decay; mv.y *= decay;
+            float2 kv = sk2[i];
+            float2 qv = sq2[i];
+            mv.x += delta * kv.x;
+            mv.y += delta * kv.y;
+            half2 mh = __float22half2_rn(mv);
+            M_row2[i] = mh;
+            if (bi < 3) {
+                sn_m_row2[i] = mh;
+            }
+            mq += mv.x * qv.x + mv.y * qv.y;
+        }
+        mq += __shfl_xor(mq, 1, 64);
+        mq += __shfl_xor(mq, 2, 64);
+
+        if (q_col == 0) {
+            s_oval[j] = mq * 0.0883883476f;
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            float o_val = s_oval[tid];
+            float wsum = wave64_sum_dpp_mb(o_val * o_val);
+            if ((tid & 63) == 0) s_w[tid >> 6] = wsum;
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            float rms_inv = rsqrtf((s_w[0] + s_w[1]) / 128.0f + 1e-6f);
+            const float* z_all = qkv_raw + 8192;
+            float out_v = (s_oval[tid] * rms_inv * ssm_norm[tid]) * fast_sigmoid_mb(z_all[h * 128 + tid]);
+            int gb = bi * 128 + h * 4 + (tid >> 5);
+            quantize_q8_32lanes_mb(out_v, tid & 31, out_qs_batch + gb * 8, out_ds_batch + gb);
+        }
+        __syncthreads();
+    }
+}
+
+// Grid: (1, 1, 1), Block: (128, 1, 1) -> sequential k_raw_ring update for 4 tokens on 1 slot
+extern "C" __global__ __launch_bounds__(128, 4)
+void qsa_idx_k_pool_only_seq4(
+    const float*  __restrict__ k_raw_batch,  // [4, 128]
+    const float*  __restrict__ k_norm_w,     // [128]
+    const int*    __restrict__ slot_ids,     // [4]
+    const int*    __restrict__ step_states,  // [4, 9]
+    float* const* __restrict__ k_ring_ptrs,  // [n_slots]
+    int*          __restrict__ pool_qs,
+    half*         __restrict__ pool_d,
+    const int*    __restrict__ page_table,
+    int                        max_pages
+) {
+    __shared__ float s_red[2];
+    __shared__ float s_vec[128];
+    int tid = threadIdx.x;
+    int slot_id = slot_ids[0];
+    float* k_raw_ring = k_ring_ptrs[slot_id];
+    const int* pt = page_table + (size_t)slot_id * (size_t)max_pages;
+
+    for (int bi = 0; bi < 4; ++bi) {
+        const int* st = step_states + bi * 9;
+        int pos = st[0];
+        int slot4 = pos & 3;
+        float kv = k_raw_batch[(size_t)bi * 128 + tid];
+        k_raw_ring[slot4 * 128 + tid] = kv;
+        if (slot4 != 3) continue;
+
+        float mean_k = 0.25f * (
+            k_raw_ring[0 * 128 + tid] +
+            k_raw_ring[1 * 128 + tid] +
+            k_raw_ring[2 * 128 + tid] +
+            kv
+        );
+        float wsum = wave64_sum_dpp_mb(mean_k * mean_k);
+        if ((tid & 63) == 0) s_red[tid >> 6] = wsum;
+        __syncthreads();
+        float rms = rsqrtf((s_red[0] + s_red[1]) / 128.0f + 1e-6f);
+        s_vec[tid] = mean_k * rms * k_norm_w[tid];
+        __syncthreads();
+
+        float out_v = s_vec[tid];
+        if (tid < 64) {
+            int pair = tid & 31;
+            int mpos = (pair % 3 == 1 && pair < 33) ? st[7]
+                     : (pair % 3 == 2 && pair < 30) ? st[8]
+                     : st[6];
+            float theta = (float)mpos * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
+            float c = cosf(theta), s = sinf(theta);
+            float x0 = s_vec[pair], x1 = s_vec[pair + 32];
+            out_v = (tid < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+
+        int sub32 = tid & 31;
+        float amax = fabsf(out_v);
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 64));
+        float d = amax / 127.0f;
+        float id = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(out_v * id)));
+        int qb = (int)(unsigned char)(signed char)q;
+        int qb1 = __shfl_xor(qb, 1, 64);
+        int w2 = qb | (qb1 << 8);
+        int w2_hi = __shfl_xor(w2, 2, 64);
+
+        size_t blk_idx = (size_t)paged_pool_blk_mb(pt, pos >> 2);
+        size_t gb = blk_idx * 4 + (size_t)(tid >> 5);
+        if ((sub32 & 3) == 0) pool_qs[gb * 8 + (sub32 >> 2)] = w2 | (w2_hi << 16);
+        if (sub32 == 0) pool_d[gb] = __float2half(d);
+    }
+}
+
+// Grid: (5, 1, 1), Block: (128, 1, 1) -> q_idx parallel for 4 tokens, k_raw_ring sequential
+extern "C" __global__ __launch_bounds__(128, 4)
+void qsa_indexer_prep_mrope_seq4(
+    const float*  __restrict__ q_idx_batch,  // [4, 512]
+    const float*  __restrict__ k_raw_batch,  // [4, 128]
+    const float*  __restrict__ q_norm_w,     // [128]
+    const float*  __restrict__ k_norm_w,     // [128]
+    const int*    __restrict__ slot_ids,     // [4]
+    const int*    __restrict__ step_states,  // [4, 9]
+    float* const* __restrict__ k_ring_ptrs,  // [n_slots]
+    int*          __restrict__ out_q_qs,     // [4, 16 * 8]
+    half2*        __restrict__ out_q_ds,     // [4, 16]
+    int*          __restrict__ pool_qs,
+    half*         __restrict__ pool_d,
+    const int*    __restrict__ page_table,
+    int                        max_pages
+) {
+    __shared__ float s_red[2];
+    __shared__ float s_vec[128];
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    int slot_id = slot_ids[0];
+
+    if (b < 4) {
+        for (int bi = 0; bi < 4; ++bi) {
+            const int* st = step_states + bi * 9;
+            float x = q_idx_batch[(size_t)bi * 512 + b * 128 + tid];
+            float wsum = wave64_sum_dpp_mb(x * x);
+            if ((tid & 63) == 0) s_red[tid >> 6] = wsum;
+            __syncthreads();
+            float rms = rsqrtf((s_red[0] + s_red[1]) / 128.0f + 1e-6f);
+            s_vec[tid] = x * rms * q_norm_w[tid];
+            __syncthreads();
+
+            float out_v = s_vec[tid];
+            if (tid < 64) {
+                int pair = tid & 31;
+                float theta = (float)st[5] * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
+                float c = cosf(theta), s = sinf(theta);
+                float x0 = s_vec[pair], x1 = s_vec[pair + 32];
+                out_v = (tid < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+            }
+            int gb = bi * 16 + b * 4 + (tid >> 5);
+            quantize_q8_32lanes_mb(out_v, tid & 31, out_q_qs + gb * 8, out_q_ds + gb);
+            __syncthreads();
+        }
+        return;
+    }
+
+    float* k_raw_ring = k_ring_ptrs[slot_id];
+    const int* pt = page_table + (size_t)slot_id * (size_t)max_pages;
+    for (int bi = 0; bi < 4; ++bi) {
+        const int* st = step_states + bi * 9;
+        int pos = st[0];
+        int slot4 = pos & 3;
+        float kv = k_raw_batch[(size_t)bi * 128 + tid];
+        k_raw_ring[slot4 * 128 + tid] = kv;
+        if (slot4 != 3) continue;
+
+        float mean_k = 0.25f * (
+            k_raw_ring[0 * 128 + tid] +
+            k_raw_ring[1 * 128 + tid] +
+            k_raw_ring[2 * 128 + tid] +
+            kv
+        );
+        float wsum = wave64_sum_dpp_mb(mean_k * mean_k);
+        if ((tid & 63) == 0) s_red[tid >> 6] = wsum;
+        __syncthreads();
+        float rms = rsqrtf((s_red[0] + s_red[1]) / 128.0f + 1e-6f);
+        s_vec[tid] = mean_k * rms * k_norm_w[tid];
+        __syncthreads();
+
+        float out_v = s_vec[tid];
+        if (tid < 64) {
+            int pair = tid & 31;
+            int mpos = (pair % 3 == 1 && pair < 33) ? st[7]
+                     : (pair % 3 == 2 && pair < 30) ? st[8]
+                     : st[6];
+            float theta = (float)mpos * powf(10000000.0f, -2.0f * (float)pair / 64.0f);
+            float c = cosf(theta), s = sinf(theta);
+            float x0 = s_vec[pair], x1 = s_vec[pair + 32];
+            out_v = (tid < 32) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
+        }
+
+        int sub32 = tid & 31;
+        float amax = fabsf(out_v);
+        #pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 64));
+        float d = amax / 127.0f;
+        float id = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(out_v * id)));
+        int qb = (int)(unsigned char)(signed char)q;
+        int qb1 = __shfl_xor(qb, 1, 64);
+        int w2 = qb | (qb1 << 8);
+        int w2_hi = __shfl_xor(w2, 2, 64);
+
+        size_t blk_idx = (size_t)paged_pool_blk_mb(pt, pos >> 2);
+        size_t gb = blk_idx * 4 + (size_t)(tid >> 5);
+        if ((sub32 & 3) == 0) pool_qs[gb * 8 + (sub32 >> 2)] = w2 | (w2_hi << 16);
+        if (sub32 == 0) pool_d[gb] = __float2half(d);
+    }
+}
+
+
+// ============================================================================
+// T15: Vectorized uint4 Coalesced GDN for Multi-Slot B<=4 & Lossless PLD seq4 (idx4<<3 fixed)
+// ============================================================================
+
+extern "C" __global__ __launch_bounds__(512, 2)
+void gdn_conv_and_state_step_q8_mb_v2(
+    const float*  __restrict__ qkv_batch,
+    const float*  __restrict__ ba_batch,
+    const float*  __restrict__ conv_w,
+    const float*  __restrict__ ssm_dt,
+    const float*  __restrict__ ssm_a,
+    float* const* __restrict__ conv_hist_ptrs,
+    const float*  __restrict__ ssm_norm,
+    half* const*  __restrict__ m_ptrs,
+    const int*    __restrict__ slot_ids,
+    const int*    __restrict__ step_states,
+    int*          __restrict__ out_qs_batch,
+    half2*        __restrict__ out_ds_batch
+) {
+    __shared__ float s_k[128];
+    __shared__ float s_q[128];
+    __shared__ float s_v[128];
+    __shared__ float s_oval[128];
+    __shared__ float s_w[4];
+    __shared__ float s_beta;
+    __shared__ float s_decay;
+
+    int h = blockIdx.x;
+    int bi = blockIdx.y;
+    int tid = threadIdx.x;
+    int hk = h & 15;
+    int slot_id = slot_ids[bi];
+    int hist_pos = step_states[bi * 9 + 1];
+    int p1 = (hist_pos + 2) % 3;
+    int p2 = (hist_pos + 1) % 3;
+
+    float* conv_hist = conv_hist_ptrs[slot_id];
+    half* state_m = m_ptrs[slot_id];
+    const float* qkv_raw = qkv_batch + (size_t)bi * 12288;
+    const float* ba_raw  = ba_batch + (size_t)bi * 64;
+
+    if (tid < 128) {
+        int ch = hk * 128 + tid;
+        float x = qkv_raw[ch];
+        float c0 = conv_hist[p2 * 8192 + ch];
+        float c1 = conv_hist[p1 * 8192 + ch];
+        if (h < 16) conv_hist[hist_pos * 8192 + ch] = x;
+        float y = fast_silu_mb(conv_w[ch * 4 + 1] * c0 + conv_w[ch * 4 + 2] * c1 + conv_w[ch * 4 + 3] * x);
+        float ss = wave64_sum_dpp_mb(y * y);
+        if ((tid & 63) == 0) s_w[tid >> 6] = ss;
+        s_q[tid] = y;
+    } else if (tid < 256) {
+        int i = tid - 128;
+        int ch = 2048 + hk * 128 + i;
+        float x = qkv_raw[ch];
+        float c0 = conv_hist[p2 * 8192 + ch];
+        float c1 = conv_hist[p1 * 8192 + ch];
+        if (h < 16) conv_hist[hist_pos * 8192 + ch] = x;
+        float y = fast_silu_mb(conv_w[ch * 4 + 1] * c0 + conv_w[ch * 4 + 2] * c1 + conv_w[ch * 4 + 3] * x);
+        float ss = wave64_sum_dpp_mb(y * y);
+        if ((tid & 63) == 0) s_w[tid >> 6] = ss;
+        s_k[i] = y;
+    } else if (tid < 384) {
+        int i = tid - 256;
+        int ch = 4096 + h * 128 + i;
+        float x = qkv_raw[ch];
+        float c0 = conv_hist[p2 * 8192 + ch];
+        float c1 = conv_hist[p1 * 8192 + ch];
+        conv_hist[hist_pos * 8192 + ch] = x;
+        s_v[i] = fast_silu_mb(conv_w[ch * 4 + 1] * c0 + conv_w[ch * 4 + 2] * c1 + conv_w[ch * 4 + 3] * x);
+    } else if (tid == 384) {
+        s_beta = fast_sigmoid_mb(ba_raw[h]);
+        s_decay = __expf(softplus_stable_mb(ba_raw[32 + h] + ssm_dt[h]) * ssm_a[h]);
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        s_q[tid] *= rsqrtf(s_w[0] + s_w[1] + 1e-6f);
+    } else if (tid < 256) {
+        s_k[tid - 128] *= rsqrtf(s_w[2] + s_w[3] + 1e-6f);
+    }
+    __syncthreads();
+
+    int j = tid >> 2;
+    int q_col = tid & 3;
+    float decay = s_decay;
+    float beta  = s_beta;
+    float vj    = s_v[j];
+
+    uint4* M_row4 = (uint4*)(state_m + ((size_t)h * 128 + j) * 128);
+    uint4 m_reg[4];
+    float mk = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int idx4 = q_col + (i << 2);
+        uint4 u = M_row4[idx4];
+        const half2* h2 = (const half2*)&u;
+        const float2* sk2 = (const float2*)(s_k + (idx4 << 3));
+        half2 out_h2[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float2 mv = __half22float2(h2[c]);
+            mv.x *= decay; mv.y *= decay;
+            out_h2[c] = __float22half2_rn(mv);
+            float2 kv = sk2[c];
+            mk += mv.x * kv.x + mv.y * kv.y;
+        }
+        m_reg[i] = *(const uint4*)out_h2;
+    }
+    mk += __shfl_xor(mk, 1, 64);
+    mk += __shfl_xor(mk, 2, 64);
+
+    float delta = (vj - mk) * beta;
+    float mq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int idx4 = q_col + (i << 2);
+        uint4 u = m_reg[i];
+        const half2* h2 = (const half2*)&u;
+        const float2* sk2 = (const float2*)(s_k + (idx4 << 3));
+        const float2* sq2 = (const float2*)(s_q + (idx4 << 3));
+        half2 out_h2[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float2 mv = __half22float2(h2[c]);
+            float2 kv = sk2[c];
+            float2 qv = sq2[c];
+            mv.x += delta * kv.x;
+            mv.y += delta * kv.y;
+            out_h2[c] = __float22half2_rn(mv);
+            mq += mv.x * qv.x + mv.y * qv.y;
+        }
+        M_row4[idx4] = *(const uint4*)out_h2;
+    }
+    mq += __shfl_xor(mq, 1, 64);
+    mq += __shfl_xor(mq, 2, 64);
+
+    if (q_col == 0) {
+        s_oval[j] = mq * 0.0883883476f;
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        float o_val = s_oval[tid];
+        float wsum = wave64_sum_dpp_mb(o_val * o_val);
+        if ((tid & 63) == 0) s_w[tid >> 6] = wsum;
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        float rms_inv = rsqrtf((s_w[0] + s_w[1]) / 128.0f + 1e-6f);
+        const float* z_all = qkv_raw + 8192;
+        float out_v = (s_oval[tid] * rms_inv * ssm_norm[tid]) * fast_sigmoid_mb(z_all[h * 128 + tid]);
+        int gb = bi * 128 + h * 4 + (tid >> 5);
+        quantize_q8_32lanes_mb(out_v, tid & 31, out_qs_batch + gb * 8, out_ds_batch + gb);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512, 1)
+void gdn_conv_and_state_step_q8_seq4_v2(
+    const float*  __restrict__ qkv_batch,
+    const float*  __restrict__ ba_batch,
+    const float*  __restrict__ conv_w,
+    const float*  __restrict__ ssm_dt,
+    const float*  __restrict__ ssm_a,
+    float* const* __restrict__ conv_hist_ptrs,
+    const float*  __restrict__ ssm_norm,
+    half* const*  __restrict__ m_ptrs,
+    const int*    __restrict__ slot_ids,
+    const int*    __restrict__ step_states,
+    int*          __restrict__ out_qs_batch,
+    half2*        __restrict__ out_ds_batch,
+    half*         __restrict__ snap_m_3,
+    float*        __restrict__ snap_conv_3
+) {
+    __shared__ float s_k[128];
+    __shared__ float s_q[128];
+    __shared__ float s_v[128];
+    __shared__ float s_oval[128];
+    __shared__ float s_w[4];
+    __shared__ float s_beta;
+    __shared__ float s_decay;
+
+    int h = blockIdx.x;
+    int tid = threadIdx.x;
+    int hk = h & 15;
+    int slot_id = slot_ids[0];
+
+    float* conv_hist = conv_hist_ptrs[slot_id];
+    half* state_m = m_ptrs[slot_id];
+
+    int hist_pos0 = step_states[0 * 9 + 1];
+    int p1_0 = (hist_pos0 + 2) % 3;
+    int p2_0 = (hist_pos0 + 1) % 3;
+
+    int ch_conv = 0;
+    float c0_reg = 0.0f, c1_reg = 0.0f;
+    if (tid < 128) {
+        ch_conv = hk * 128 + tid;
+        c0_reg = conv_hist[p2_0 * 8192 + ch_conv];
+        c1_reg = conv_hist[p1_0 * 8192 + ch_conv];
+    } else if (tid < 256) {
+        ch_conv = 2048 + hk * 128 + (tid - 128);
+        c0_reg = conv_hist[p2_0 * 8192 + ch_conv];
+        c1_reg = conv_hist[p1_0 * 8192 + ch_conv];
+    } else if (tid < 384) {
+        ch_conv = 4096 + h * 128 + (tid - 256);
+        c0_reg = conv_hist[p2_0 * 8192 + ch_conv];
+        c1_reg = conv_hist[p1_0 * 8192 + ch_conv];
+    }
+
+    int j = tid >> 2;
+    int q_col = tid & 3;
+    uint4* M_row4 = (uint4*)(state_m + ((size_t)h * 128 + j) * 128);
+
+    #pragma unroll 1
+    for (int bi = 0; bi < 4; ++bi) {
+        int hist_pos = step_states[bi * 9 + 1];
+        int p1 = (hist_pos + 2) % 3;
+        int p2 = (hist_pos + 1) % 3;
+        const float* qkv_raw = qkv_batch + (size_t)bi * 12288;
+        const float* ba_raw  = ba_batch + (size_t)bi * 64;
+
+        float x_cur = 0.0f;
+        if (tid < 128) {
+            x_cur = qkv_raw[ch_conv];
+            if (h < 16) conv_hist[hist_pos * 8192 + ch_conv] = x_cur;
+            float y = fast_silu_mb(conv_w[ch_conv * 4 + 1] * c0_reg + conv_w[ch_conv * 4 + 2] * c1_reg + conv_w[ch_conv * 4 + 3] * x_cur);
+            float ss = wave64_sum_dpp_mb(y * y);
+            if ((tid & 63) == 0) s_w[tid >> 6] = ss;
+            s_q[tid] = y;
+        } else if (tid < 256) {
+            int i = tid - 128;
+            x_cur = qkv_raw[ch_conv];
+            if (h < 16) conv_hist[hist_pos * 8192 + ch_conv] = x_cur;
+            float y = fast_silu_mb(conv_w[ch_conv * 4 + 1] * c0_reg + conv_w[ch_conv * 4 + 2] * c1_reg + conv_w[ch_conv * 4 + 3] * x_cur);
+            float ss = wave64_sum_dpp_mb(y * y);
+            if ((tid & 63) == 0) s_w[tid >> 6] = ss;
+            s_k[i] = y;
+        } else if (tid < 384) {
+            int i = tid - 256;
+            x_cur = qkv_raw[ch_conv];
+            conv_hist[hist_pos * 8192 + ch_conv] = x_cur;
+            s_v[i] = fast_silu_mb(conv_w[ch_conv * 4 + 1] * c0_reg + conv_w[ch_conv * 4 + 2] * c1_reg + conv_w[ch_conv * 4 + 3] * x_cur);
+        } else if (tid == 384) {
+            s_beta = fast_sigmoid_mb(ba_raw[h]);
+            s_decay = __expf(softplus_stable_mb(ba_raw[32 + h] + ssm_dt[h]) * ssm_a[h]);
+        }
+        __syncthreads();
+
+        if (bi < 3) {
+            float* sn_c = snap_conv_3 + (size_t)bi * (3 * 8192);
+            if ((tid < 256 && h < 16) || (tid >= 256 && tid < 384)) {
+                sn_c[p2 * 8192 + ch_conv] = c0_reg;
+                sn_c[p1 * 8192 + ch_conv] = c1_reg;
+                sn_c[hist_pos * 8192 + ch_conv] = x_cur;
+            }
+        }
+        c0_reg = c1_reg;
+        c1_reg = x_cur;
+
+        if (tid < 128) {
+            s_q[tid] *= rsqrtf(s_w[0] + s_w[1] + 1e-6f);
+        } else if (tid < 256) {
+            s_k[tid - 128] *= rsqrtf(s_w[2] + s_w[3] + 1e-6f);
+        }
+        __syncthreads();
+
+        float decay = s_decay;
+        float beta  = s_beta;
+        float vj    = s_v[j];
+
+        float mk = 0.0f;
+        #pragma unroll 2
+        for (int i = 0; i < 4; ++i) {
+            int idx4 = q_col + (i << 2);
+            uint4 u = M_row4[idx4];
+            const half2* h2 = (const half2*)&u;
+            const float2* sk2 = (const float2*)(s_k + (idx4 << 3));
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float2 mv = __half22float2(h2[c]);
+                float2 kv = sk2[c];
+                mk += (mv.x * decay) * kv.x + (mv.y * decay) * kv.y;
+            }
+        }
+        mk += __shfl_xor(mk, 1, 64);
+        mk += __shfl_xor(mk, 2, 64);
+
+        float delta = (vj - mk) * beta;
+        float mq = 0.0f;
+        uint4* sn_m_row4 = (bi < 3) ? (uint4*)(snap_m_3 + (size_t)bi * (32 * 128 * 128) + ((size_t)h * 128 + j) * 128) : nullptr;
+        #pragma unroll 2
+        for (int i = 0; i < 4; ++i) {
+            int idx4 = q_col + (i << 2);
+            uint4 u = M_row4[idx4];
+            const half2* h2 = (const half2*)&u;
+            const float2* sk2 = (const float2*)(s_k + (idx4 << 3));
+            const float2* sq2 = (const float2*)(s_q + (idx4 << 3));
+            half2 out_h2[4];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float2 mv = __half22float2(h2[c]);
+                mv.x = mv.x * decay + delta * sk2[c].x;
+                mv.y = mv.y * decay + delta * sk2[c].y;
+                out_h2[c] = __float22half2_rn(mv);
+                float2 qv = sq2[c];
+                mq += mv.x * qv.x + mv.y * qv.y;
+            }
+            uint4 out_u = *(const uint4*)out_h2;
+            M_row4[idx4] = out_u;
+            if (bi < 3) sn_m_row4[idx4] = out_u;
+        }
+        mq += __shfl_xor(mq, 1, 64);
+        mq += __shfl_xor(mq, 2, 64);
+
+        if (q_col == 0) {
+            s_oval[j] = mq * 0.0883883476f;
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            float o_val = s_oval[tid];
+            float wsum = wave64_sum_dpp_mb(o_val * o_val);
+            if ((tid & 63) == 0) s_w[tid >> 6] = wsum;
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            float rms_inv = rsqrtf((s_w[0] + s_w[1]) / 128.0f + 1e-6f);
+            const float* z_all = qkv_raw + 8192;
+            float out_v = (s_oval[tid] * rms_inv * ssm_norm[tid]) * fast_sigmoid_mb(z_all[h * 128 + tid]);
+            int gb = bi * 128 + h * 4 + (tid >> 5);
+            quantize_q8_32lanes_mb(out_v, tid & 31, out_qs_batch + gb * 8, out_ds_batch + gb);
+        }
+        __syncthreads();
+    }
+}

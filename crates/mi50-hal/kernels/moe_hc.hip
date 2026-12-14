@@ -2982,6 +2982,136 @@ void moe_router_gemv_top8_fused_f16(
 }
 
 // ============================================================================
+
+// T18-A: Fused Router FP16 GEMV + Top-8 su 64 WG (256 wave = 1 expert/wave su 60 CU) + _nxt prefetch
+extern "C" __global__ __launch_bounds__(256, 4)
+void moe_router_gemv_top8_fused_f16_g64(
+    const half*  __restrict__ w_gate_inp,
+    const half*  __restrict__ w_gate_inp_sh,
+    const float* __restrict__ cur_f32,
+    float*       __restrict__ out_logits,
+    int*         __restrict__ wg_done_cnt,
+    int*         __restrict__ out_exp_ids,
+    float*       __restrict__ out_exp_weights
+) {
+    __shared__ float s_x[2048];
+    __shared__ bool  s_is_last;
+    int tid = threadIdx.x;
+    int wave_id = tid >> 6;
+    int lane = tid & 63;
+
+    ((float4*)s_x)[tid]       = ((const float4*)cur_f32)[tid];
+    ((float4*)s_x)[tid + 256] = ((const float4*)cur_f32)[tid + 256];
+    if (tid == 0) s_is_last = false;
+    __syncthreads();
+
+    const float4* sx = (const float4*)s_x;
+    int expert = (blockIdx.x << 2) + wave_id;
+    {
+        const uint4* wr = (const uint4*)(w_gate_inp + (size_t)expert * 2048);
+        uint4 w_nxt = wr[lane];
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint4 wv = w_nxt;
+            int b = lane + (j << 6);
+            if (j + 1 < 4) w_nxt = wr[lane + ((j + 1) << 6)];
+            const half2* h = (const half2*)&wv;
+            float2 f0 = __half22float2(h[0]);
+            float2 f1 = __half22float2(h[1]);
+            float2 f2 = __half22float2(h[2]);
+            float2 f3 = __half22float2(h[3]);
+            float4 x0 = sx[b * 2];
+            float4 x1 = sx[b * 2 + 1];
+            acc += f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w
+                 + f2.x * x1.x + f2.y * x1.y + f3.x * x1.z + f3.y * x1.w;
+        }
+        float sum = wave64_sum_dpp(acc);
+        if (lane == 0) out_logits[expert] = sum;
+    }
+
+    if (blockIdx.x == 0 && wave_id == 0) {
+        const uint4* wr = (const uint4*)w_gate_inp_sh;
+        uint4 w_nxt = wr[lane];
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint4 wv = w_nxt;
+            int b = lane + (j << 6);
+            if (j + 1 < 4) w_nxt = wr[lane + ((j + 1) << 6)];
+            const half2* h = (const half2*)&wv;
+            float2 f0 = __half22float2(h[0]);
+            float2 f1 = __half22float2(h[1]);
+            float2 f2 = __half22float2(h[2]);
+            float2 f3 = __half22float2(h[3]);
+            float4 x0 = sx[b * 2];
+            float4 x1 = sx[b * 2 + 1];
+            acc += f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w
+                 + f2.x * x1.x + f2.y * x1.y + f3.x * x1.z + f3.y * x1.w;
+        }
+        float sum = wave64_sum_dpp(acc);
+        if (lane == 0) out_logits[256] = sum;
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        unsigned int prev = atomicAdd((unsigned int*)wg_done_cnt, 1u);
+        if (prev == 63u) {
+            *wg_done_cnt = 0;
+            s_is_last = true;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last || wave_id != 0) return;
+
+    float v0 = out_logits[lane];
+    float v1 = out_logits[64 + lane];
+    float v2 = out_logits[128 + lane];
+    float v3 = out_logits[192 + lane];
+    float sh_logit = (lane == 0) ? out_logits[256] : 0.0f;
+
+    float lmax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    float gmax = wave64_max_dpp(lmax);
+
+    float e0 = __expf(v0 - gmax);
+    float e1 = __expf(v1 - gmax);
+    float e2 = __expf(v2 - gmax);
+    float e3 = __expf(v3 - gmax);
+    float gsum = wave64_sum_dpp(e0 + e1 + e2 + e3);
+    float inv_sum = 1.0f / gsum;
+
+    float p[4] = { e0 * inv_sum, e1 * inv_sum, e2 * inv_sum, e3 * inv_sum };
+    float top_sum = 0.0f;
+
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float bval = fmaxf(fmaxf(p[0], p[1]), fmaxf(p[2], p[3]));
+        float g_bv = wave64_max_dpp(bval);
+        int cand = (p[0] == g_bv) ? lane
+                 : (p[1] == g_bv) ? (64 + lane)
+                 : (p[2] == g_bv) ? (128 + lane)
+                 : (p[3] == g_bv) ? (192 + lane) : 999999;
+        #pragma unroll
+        for (int off = 32; off >= 1; off >>= 1) {
+            int o = __shfl_xor(cand, off, 64);
+            if (o < cand) cand = o;
+        }
+        if ((cand & 63) == lane) p[cand >> 6] = -1.0f;
+        if (lane == 0) {
+            out_exp_ids[k] = cand;
+            out_exp_weights[k] = g_bv;
+        }
+        top_sum += g_bv;
+    }
+
+    if (lane == 0) {
+        out_exp_weights[8] = fast_sigmoid(sh_logit);
+        float inv_top = 1.0f / top_sum;
+        for (int k = 0; k < 8; ++k) out_exp_weights[k] *= inv_top;
+    }
+}
+
 // PATCH P2-tail: Eliminazione wave tail su HyperConnections (81 volte/token)
 // 1) q5_soa_gemv_k256_5row: grid(52, 1, 1), block(320) -> 1 wave su 52 CU (niente 2a wave a 5 CU!)
 // 2) hc_fused_silu_up_mix_q5_32: grid(32, 1, 1), block(256) -> 1 wave (niente 2a wave a 4 CU!)
@@ -3116,28 +3246,32 @@ void hc_fused_silu_up_mix_q5_32(
 }
 
 // ============================================================================
-// PATCH T07A (VERA P2 + P4.2): HyperConnections 64-WG su 60 CU + LDS k256 + MoE Down 64-WG
+// PATCH T08.2: HyperConnections 64-WG su 60 CU ZERO-ATOMIC (d_hc_part256[4][256] in L2)
 // ============================================================================
 
-// P2-A: Applica RMSNorm + quantizzazione Q8_1 usando d_hc_sumsq[4] pre-accumulato dai produttori.
-// Grid (64, 1, 1), block (128, 1, 1): 16 WG per stream = 64 WG sulle 60 CU (invece di grid(4)!)
-// Zero __syncthreads() e zero riduzioni inter-wave!
+// Legge le 256 somme parziali scritte senza atomiche dal produttore precedente e normalizza+quantizza su 64 WG (60 CU)
 extern "C" __global__ __launch_bounds__(128, 8)
-void hc_apply_norm_q8_64(
+void hc_apply_norm_q8_64_p256(
     const float* __restrict__ res_hc,
     const float* __restrict__ w_norm,
-    const float* __restrict__ hc_sumsq,
+    const float* __restrict__ hc_part256,
     float*       __restrict__ out_xn,
     int*         __restrict__ xn_q8_qs,
     half2*       __restrict__ xn_q8_ds
 ) {
+    __shared__ float s_w[2];
     int c   = blockIdx.x >> 4; // 0..3
     int sub = blockIdx.x & 15; // 0..15 (128 elementi per WG = 4 blocchi Q8_1)
     int tid = threadIdx.x;     // 0..127
-    int idx = (sub << 7) + tid;
-    int off = (c << 11) + idx;
 
-    float rms_inv = rsqrtf(hc_sumsq[c] * (1.0f / 2048.0f) + 1e-6f);
+    const float* hp = hc_part256 + (c << 8);
+    float p = hp[tid] + hp[128 + tid];
+    float wsum = wave64_sum_dpp(p);
+    if ((tid & 63) == 0) s_w[tid >> 6] = wsum;
+    __syncthreads();
+
+    float rms_inv = rsqrtf((s_w[0] + s_w[1]) * (1.0f / 2048.0f) + 1e-6f);
+    int off = (c << 11) + (sub << 7) + tid;
     float v = res_hc[off] * rms_inv * w_norm[off];
     out_xn[off] = v;
 
@@ -3145,80 +3279,9 @@ void hc_apply_norm_q8_64(
     quantize_q8_32lanes(v, tid & 31, xn_q8_qs + gb * 8, xn_q8_ds + gb);
 }
 
-// P2-B: GEMV k=8192 (256 blocchi Q8) con staging x in LDS (9 KB) e 2 righe/wave (mr2).
-// Grid (65, 1, 1), block (128, 1, 1): #pragma unroll 1 + bounds(128, 4) garantiscono 0 VGPR spill.
-extern "C" __global__ __launch_bounds__(128, 4)
-void q5_soa_gemv_k256_lds_mr2(
-    const uint4*        __restrict__ w_qs,
-    const unsigned int* __restrict__ w_qh,
-    const half2*        __restrict__ w_dm,
-    const int*          __restrict__ x_qs,
-    const half2*        __restrict__ x_ds,
-    float*              __restrict__ y,
-    int rows,
-    float*              __restrict__ clear_sumsq
-) {
-    __shared__ int   s_xqs[256 * 8]; // 8 KB
-    __shared__ half2 s_xds[256];     // 1 KB
-
-    int tid = threadIdx.x;
-    if (blockIdx.x == 0 && tid < 4 && clear_sumsq != nullptr) {
-        clear_sumsq[tid] = 0.0f;
-    }
-
-    // 128 thread caricano 2048 int (512 int4 = 4 int4/thread) e 256 half2 (2/thread)
-    int4* sx4 = (int4*)s_xqs;
-    const int4* gx4 = (const int4*)x_qs;
-    sx4[tid]       = gx4[tid];
-    sx4[tid + 128] = gx4[tid + 128];
-    sx4[tid + 256] = gx4[tid + 256];
-    sx4[tid + 384] = gx4[tid + 384];
-    s_xds[tid]       = x_ds[tid];
-    s_xds[tid + 128] = x_ds[tid + 128];
-    __syncthreads();
-
-    int wave_id = tid >> 6; // 0..1
-    int lane_id = tid & 63;
-    int r0 = (blockIdx.x << 2) + (wave_id << 1);
-    int r1 = r0 + 1;
-    if (r0 >= rows) return;
-    bool has_r1 = (r1 < rows);
-
-    size_t ro0 = (size_t)r0 << 8;
-    size_t ro1 = (size_t)r1 << 8;
-    int b_swz = lane_id ^ ((r0 & 15) << 2);
-
-    float acc0 = 0.0f, acc1 = 0.0f;
-    #pragma unroll 1
-    for (int it = 0; it < 4; ++it) {
-        int b = b_swz + (it << 6);
-        const int* xp = s_xqs + (b << 3);
-        float2 xf = __half22float2(s_xds[b]);
-        int x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-        int x4 = xp[4], x5 = xp[5], x6 = xp[6], x7 = xp[7];
-
-        float2 wf0 = __half22float2(w_dm[ro0 + b]);
-        int d0 = q5_sdot4_regs(w_qs[ro0 + b], w_qh[ro0 + b], x0, x1, x2, x3, x4, x5, x6, x7);
-        acc0 += wf0.x * xf.x * (float)d0 + wf0.y * xf.y;
-
-        if (has_r1) {
-            float2 wf1 = __half22float2(w_dm[ro1 + b]);
-            int d1 = q5_sdot4_regs(w_qs[ro1 + b], w_qh[ro1 + b], x0, x1, x2, x3, x4, x5, x6, x7);
-            acc1 += wf1.x * xf.x * (float)d1 + wf1.y * xf.y;
-        }
-    }
-
-    float s0 = wave64_sum_dpp(acc0);
-    if (lane_id == 0) y[r0] = s0;
-    if (has_r1) {
-        float s1 = wave64_sum_dpp(acc1);
-        if (lane_id == 0) y[r1] = s1;
-    }
-}
-
-// P2-C: Produttore res_hc (ssm_out / qsa_out) con accumulo fuso di d_hc_sumsq[4] nell'epilogo.
+// Produttore res_hc (ssm_out / qsa_out, grid 256) che scrive 256 somme parziali senza atomicAdd
 extern "C" __global__ __launch_bounds__(256, 6)
-void q5_soa_gemv_sdot4_hc_lds_v2_sq(
+void q5_soa_gemv_sdot4_hc_lds_v2_p256(
     const uint4*        __restrict__ w_qs,
     const unsigned int* __restrict__ w_qh,
     const half2*        __restrict__ w_dm,
@@ -3228,7 +3291,7 @@ void q5_soa_gemv_sdot4_hc_lds_v2_sq(
     float*              __restrict__ res_hc,
     int rows,
     int k_blocks,
-    float*              __restrict__ out_sumsq
+    float*              __restrict__ out_part256
 ) {
     __shared__ int   s_xqs[128 * 8];
     __shared__ half2 s_xds[128];
@@ -3290,14 +3353,13 @@ void q5_soa_gemv_sdot4_hc_lds_v2_sq(
         sq += __shfl_xor(sq, 4, 64);
         sq += __shfl_xor(sq, 2, 64);
         sq += __shfl_xor(sq, 1, 64);
-        if (r == 0) atomicAdd(out_sumsq + c, sq);
+        if (r == 0) out_part256[(c << 8) + blockIdx.x] = sq;
     }
 }
 
-// P4.2 + P2-D: MoE Down Q5 su 64 WG (elimina la 3a ondata da 8 WG su 60 CU!),
-// carica mid_qs/mid_ds (5.2 KB) 1 sola volta in LDS per 32 righe e accumula d_hc_sumsq[4] nell'epilogo.
+// Produttore MoE Down (grid 128) con scrittura diretta su d_hc_part256[c*256 + blockIdx.x] + azzeramento metà alta
 extern "C" __global__ __launch_bounds__(256, 4)
-void moe_down_sdot4_hc_q5_64_sq(
+void moe_down_sdot4_hc_q5_p256(
     const uint4*        __restrict__ wd_qs, const unsigned int* __restrict__ wd_qh, const half2* __restrict__ wd_dm,
     const uint4*        __restrict__ wdsh_qs, const unsigned int* __restrict__ wdsh_qh, const half2* __restrict__ wdsh_dm,
     const int*          __restrict__ mid_qs,
@@ -3306,79 +3368,106 @@ void moe_down_sdot4_hc_q5_64_sq(
     const float*        __restrict__ exp_weights,
     const float*        __restrict__ inject,
     float*              __restrict__ res_hc,
-    float*              __restrict__ out_sumsq
+    float*              __restrict__ out_part256
 ) {
-    __shared__ int   s_mqs[9 * 16 * 8]; // 4608 B
-    __shared__ half2 s_mds[9 * 16];     //  576 B
-    __shared__ int   s_eid[8];
-    __shared__ float s_ew[9];
-    __shared__ float s_out[32];
+    __shared__ float s_out[16];
     __shared__ float s_inj[4];
 
     int tid = threadIdx.x;
-    // Caricamento cooperativo mid_qs (1152 int = 288 int4) in LDS
-    int4* sm4 = (int4*)s_mqs;
-    const int4* gm4 = (const int4*)mid_qs;
-    sm4[tid] = gm4[tid];
-    if (tid < 32) sm4[tid + 256] = gm4[tid + 256];
-    if (tid < 144) s_mds[tid] = mid_ds[tid];
-    if (tid < 8)   s_eid[tid] = exp_ids[tid];
-    if (tid < 9)   s_ew[tid]  = exp_weights[tid];
-    if (tid < 4)   s_inj[tid] = 2.0f * fast_sigmoid(inject[tid]);
-    __syncthreads();
-
     int wave_id = tid >> 6;
     int lane_id = tid & 63;
     int sub_row = lane_id >> 4;
     int b       = lane_id & 15;
-    int base_row = blockIdx.x << 5; // 32 righe/WG (64 WG totali su 2048 righe)
+    int base_row = blockIdx.x << 4;
+    int row     = base_row + (wave_id << 2) + sub_row;
 
+    if (tid < 4) s_inj[tid] = 2.0f * fast_sigmoid(inject[tid]);
+
+    float total_acc = 0.0f;
     #pragma unroll
-    for (int it = 0; it < 2; ++it) {
-        int r_loc = (it << 4) + (wave_id << 2) + sub_row;
-        int row = base_row + r_loc;
-        float total_acc = 0.0f;
-
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int eid = s_eid[k];
-            float w = s_ew[k];
-            size_t off = ((size_t)eid * 2048 + row) * 16 + b;
-            float2 df = __half22float2(wd_dm[off]);
-            int mb = (k << 4) + b;
-            float2 xf = __half22float2(s_mds[mb]);
-            const int* mp = s_mqs + (mb << 3);
-            int dot = q5_sdot4_regs(wd_qs[off], wd_qh[off], mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
-            total_acc += w * (df.x * xf.x * (float)dot + df.y * xf.y);
-        }
-        {
-            float w = s_ew[8];
-            size_t off = (size_t)row * 16 + b;
-            float2 df = __half22float2(wdsh_dm[off]);
-            int mb = (8 << 4) + b;
-            float2 xf = __half22float2(s_mds[mb]);
-            const int* mp = s_mqs + (mb << 3);
-            int dot = q5_sdot4_regs(wdsh_qs[off], wdsh_qh[off], mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
-            total_acc += w * (df.x * xf.x * (float)dot + df.y * xf.y);
-        }
-        float row_sum = row16_sum_dpp(total_acc);
-        if (b == 15) s_out[r_loc] = row_sum;
+    for (int k = 0; k < 8; ++k) {
+        int eid = exp_ids[k];
+        float w = exp_weights[k];
+        size_t off = ((size_t)eid * 2048 + row) * 16 + b;
+        float2 df = __half22float2(wd_dm[off]);
+        int mb = k * 16 + b;
+        float2 xf = __half22float2(mid_ds[mb]);
+        const int* mp = mid_qs + (mb << 3);
+        int dot = q5_sdot4_regs(wd_qs[off], wd_qh[off], mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
+        total_acc += w * (df.x * xf.x * (float)dot + df.y * xf.y);
     }
+    {
+        float w = exp_weights[8];
+        size_t off = (size_t)row * 16 + b;
+        float2 df = __half22float2(wdsh_dm[off]);
+        int mb = 8 * 16 + b;
+        float2 xf = __half22float2(mid_ds[mb]);
+        const int* mp = mid_qs + (mb << 3);
+        int dot = q5_sdot4_regs(wdsh_qs[off], wdsh_qh[off], mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
+        total_acc += w * (df.x * xf.x * (float)dot + df.y * xf.y);
+    }
+
+    float row_sum = row16_sum_dpp(total_acc);
+    if (b == 15) s_out[(wave_id << 2) + sub_row] = row_sum;
     __syncthreads();
 
-    if (tid < 128) {
-        int c = tid >> 5;  // 0..3
-        int r = tid & 31;  // 0..31
+    if (tid < 64) {
+        int c = tid >> 4;
+        int r = tid & 15;
         int idx = c * 2048 + base_row + r;
         float nv = res_hc[idx] + s_out[r] * s_inj[c];
         res_hc[idx] = nv;
         float sq = nv * nv;
-        sq += __shfl_xor(sq, 16, 64);
         sq += __shfl_xor(sq, 8, 64);
         sq += __shfl_xor(sq, 4, 64);
         sq += __shfl_xor(sq, 2, 64);
         sq += __shfl_xor(sq, 1, 64);
-        if (r == 0) atomicAdd(out_sumsq + c, sq);
+        if (r == 0) {
+            out_part256[(c << 8) + blockIdx.x] = sq;
+            out_part256[(c << 8) + 128 + blockIdx.x] = 0.0f;
+        }
+    }
+}
+
+// T08.1: Embed init da tok_embd Q8_0 residente in VRAM (stride 2176 B/token) + d_hc_part256[4][256]
+// Grid (1, 1, 1), block (256, 1, 1): elimina dequantize_row CPU e copia H2D 8 KB per token.
+extern "C" __global__ __launch_bounds__(256, 4)
+void embed_init_from_tok_q8_p256(
+    const unsigned char* __restrict__ tok_q8,
+    const int*           __restrict__ tok_id_ptr,
+    float*               __restrict__ res_hc_8192,
+    float*               __restrict__ out_part256
+) {
+    __shared__ float s_w[4];
+    int tid = threadIdx.x;
+    int tok_id = tok_id_ptr[0];
+    const unsigned char* row = tok_q8 + (size_t)tok_id * 2176;
+
+    int blk = tid >> 2;
+    int sub = (tid & 3) * 8;
+    const unsigned char* bp = row + blk * 34;
+    float d = __half2float(*(const half*)bp);
+    const signed char* qp = (const signed char*)(bp + 2 + sub);
+
+    int base = blk * 32 + sub;
+    float sq = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float v = (float)qp[k] * d;
+        int idx = base + k;
+        res_hc_8192[idx]        = v;
+        res_hc_8192[2048 + idx] = v;
+        res_hc_8192[4096 + idx] = v;
+        res_hc_8192[6144 + idx] = v;
+        sq += v * v;
+    }
+    float wsum = wave64_sum_dpp(sq);
+    if ((tid & 63) == 0) s_w[tid >> 6] = wsum;
+    __syncthreads();
+
+    float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    for (int c = 0; c < 4; ++c) {
+        out_part256[(c << 8) + tid] = (tid == 0) ? tot : 0.0f;
     }
 }
 
@@ -3506,271 +3595,5 @@ void moe_down_sdot4_hc_q5_sq(
         sq += __shfl_xor(sq, 2, 64);
         sq += __shfl_xor(sq, 1, 64);
         if (r == 0) atomicAdd(out_sumsq + c, sq);
-    }
-}
-
-// ============================================================================
-// PATCH T08.2: HyperConnections 60-CU Zero-Atomic (d_hc_part256[4][256])
-// ============================================================================
-
-extern "C" __global__ __launch_bounds__(128, 8)
-void hc_apply_norm_q8_64_p256(
-    const float* __restrict__ res_hc,      // [4 * 2048]
-    const float* __restrict__ w_norm,      // [4 * 2048]
-    const float* __restrict__ hc_part256,  // [4 * 256]
-    float*       __restrict__ out_xn,      // [4 * 2048]
-    int*         __restrict__ xn_q8_qs,    // [4 * 64 * 8]
-    half2*       __restrict__ xn_q8_ds     // [4 * 64]
-) {
-    __shared__ float s_w[2];
-    int c   = blockIdx.x >> 4; // 0..3
-    int sub = blockIdx.x & 15; // 0..15 (128 elementi/WG)
-    int tid = threadIdx.x;     // 0..127
-
-    const float* pc = hc_part256 + (c << 8);
-    float p = pc[tid] + pc[128 + tid];
-    float wsum = wave64_sum_dpp(p);
-    if ((tid & 63) == 0) s_w[tid >> 6] = wsum;
-    __syncthreads();
-
-    float tot_sq = s_w[0] + s_w[1];
-    float rms_inv = rsqrtf(tot_sq * (1.0f / 2048.0f) + 1e-6f);
-
-    int idx = (sub << 7) + tid;
-    int off = (c << 11) + idx;
-    float v = res_hc[off] * rms_inv * w_norm[off];
-    out_xn[off] = v;
-
-    int gb = (c << 6) + (sub << 2) + (tid >> 5);
-    quantize_q8_32lanes(v, tid & 31, xn_q8_qs + gb * 8, xn_q8_ds + gb);
-}
-
-extern "C" __global__ __launch_bounds__(256, 6)
-void q5_soa_gemv_sdot4_hc_lds_v2_p256(
-    const uint4*        __restrict__ w_qs,
-    const unsigned int* __restrict__ w_qh,
-    const half2*        __restrict__ w_dm,
-    const int*          __restrict__ x_qs,
-    const half2*        __restrict__ x_ds,
-    const float*        __restrict__ inject,
-    float*              __restrict__ res_hc,
-    int rows,
-    int k_blocks,
-    float*              __restrict__ out_part256
-) {
-    __shared__ int   s_xqs[128 * 8];
-    __shared__ half2 s_xds[128];
-    __shared__ float s_out[8];
-    __shared__ float s_inj[4];
-
-    int tid = threadIdx.x;
-    int wave_id = tid >> 6;
-    int lane_id = tid & 63;
-
-    ((int4*)s_xqs)[tid] = ((const int4*)x_qs)[tid];
-    if (tid < 128) s_xds[tid] = x_ds[tid];
-    if (tid < 4)   s_inj[tid] = 2.0f * fast_sigmoid(inject[tid]);
-    __syncthreads();
-
-    int base_row = blockIdx.x << 3;
-    int r0 = base_row + (wave_id << 1);
-    int r1 = r0 + 1;
-    int b0 = lane_id ^ ((r0 & 15) << 2);
-    int b1 = b0 + 64;
-
-    const int* xp0 = s_xqs + (b0 << 3);
-    const int* xp1 = s_xqs + (b1 << 3);
-    float2 xf0 = __half22float2(s_xds[b0]);
-    float2 xf1 = __half22float2(s_xds[b1]);
-    int x0_0 = xp0[0], x0_1 = xp0[1], x0_2 = xp0[2], x0_3 = xp0[3];
-    int x0_4 = xp0[4], x0_5 = xp0[5], x0_6 = xp0[6], x0_7 = xp0[7];
-    int x1_0 = xp1[0], x1_1 = xp1[1], x1_2 = xp1[2], x1_3 = xp1[3];
-    int x1_4 = xp1[4], x1_5 = xp1[5], x1_6 = xp1[6], x1_7 = xp1[7];
-
-    size_t ro0 = (size_t)r0 * (size_t)k_blocks;
-    size_t ro1 = (size_t)r1 * (size_t)k_blocks;
-
-    uint4 wq0_a = w_qs[ro0 + b0]; unsigned int qh0_a = w_qh[ro0 + b0]; float2 wf0_a = __half22float2(w_dm[ro0 + b0]);
-    uint4 wq0_b = w_qs[ro0 + b1]; unsigned int qh0_b = w_qh[ro0 + b1]; float2 wf0_b = __half22float2(w_dm[ro0 + b1]);
-    uint4 wq1_a = w_qs[ro1 + b0]; unsigned int qh1_a = w_qh[ro1 + b0]; float2 wf1_a = __half22float2(w_dm[ro1 + b0]);
-    uint4 wq1_b = w_qs[ro1 + b1]; unsigned int qh1_b = w_qh[ro1 + b1]; float2 wf1_b = __half22float2(w_dm[ro1 + b1]);
-
-    int d0a = q5_sdot4_regs(wq0_a, qh0_a, x0_0, x0_1, x0_2, x0_3, x0_4, x0_5, x0_6, x0_7);
-    int d0b = q5_sdot4_regs(wq0_b, qh0_b, x1_0, x1_1, x1_2, x1_3, x1_4, x1_5, x1_6, x1_7);
-    float acc0 = (wf0_a.x * xf0.x * (float)d0a + wf0_a.y * xf0.y) + (wf0_b.x * xf1.x * (float)d0b + wf0_b.y * xf1.y);
-    float sum0 = wave64_sum_dpp(acc0);
-    if (lane_id == 0) s_out[wave_id << 1] = sum0;
-
-    int d1a = q5_sdot4_regs(wq1_a, qh1_a, x0_0, x0_1, x0_2, x0_3, x0_4, x0_5, x0_6, x0_7);
-    int d1b = q5_sdot4_regs(wq1_b, qh1_b, x1_0, x1_1, x1_2, x1_3, x1_4, x1_5, x1_6, x1_7);
-    float acc1 = (wf1_a.x * xf0.x * (float)d1a + wf1_a.y * xf0.y) + (wf1_b.x * xf1.x * (float)d1b + wf1_b.y * xf1.y);
-    float sum1 = wave64_sum_dpp(acc1);
-    if (lane_id == 0) s_out[(wave_id << 1) + 1] = sum1;
-    __syncthreads();
-
-    if (tid < 32) {
-        int c = tid >> 3;
-        int r = tid & 7;
-        int idx = c * 2048 + base_row + r;
-        float nv = res_hc[idx] + s_out[r] * s_inj[c];
-        res_hc[idx] = nv;
-        float sq = nv * nv;
-        sq += __shfl_xor(sq, 4, 64);
-        sq += __shfl_xor(sq, 2, 64);
-        sq += __shfl_xor(sq, 1, 64);
-        if (r == 0) out_part256[(c << 8) + blockIdx.x] = sq;
-    }
-}
-
-extern "C" __global__ __launch_bounds__(256, 4)
-void moe_down_sdot4_hc_q5_p256(
-    const uint4*        __restrict__ wd_qs, const unsigned int* __restrict__ wd_qh, const half2* __restrict__ wd_dm,
-    const uint4*        __restrict__ wdsh_qs, const unsigned int* __restrict__ wdsh_qh, const half2* __restrict__ wdsh_dm,
-    const int*          __restrict__ mid_qs,
-    const half2*        __restrict__ mid_ds,
-    const int*          __restrict__ exp_ids,
-    const float*        __restrict__ exp_weights,
-    const float*        __restrict__ inject,
-    float*              __restrict__ res_hc,
-    float*              __restrict__ out_part256
-) {
-    __shared__ float s_out[16];
-    __shared__ float s_inj[4];
-
-    int tid = threadIdx.x;
-    int wave_id = tid >> 6;
-    int lane_id = tid & 63;
-    int sub_row = lane_id >> 4;
-    int b       = lane_id & 15;
-    int base_row = blockIdx.x << 4;
-    int row     = base_row + (wave_id << 2) + sub_row;
-
-    if (tid < 4) s_inj[tid] = 2.0f * fast_sigmoid(inject[tid]);
-
-    float total_acc = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        int eid = exp_ids[k];
-        float w = exp_weights[k];
-        size_t off = ((size_t)eid * 2048 + row) * 16 + b;
-        float2 df = __half22float2(wd_dm[off]);
-        int mb = k * 16 + b;
-        float2 xf = __half22float2(mid_ds[mb]);
-        const int* mp = mid_qs + (mb << 3);
-        int dot = q5_sdot4_regs(wd_qs[off], wd_qh[off], mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
-        total_acc += w * (df.x * xf.x * (float)dot + df.y * xf.y);
-    }
-    {
-        float w = exp_weights[8];
-        size_t off = (size_t)row * 16 + b;
-        float2 df = __half22float2(wdsh_dm[off]);
-        int mb = 8 * 16 + b;
-        float2 xf = __half22float2(mid_ds[mb]);
-        const int* mp = mid_qs + (mb << 3);
-        int dot = q5_sdot4_regs(wdsh_qs[off], wdsh_qh[off], mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
-        total_acc += w * (df.x * xf.x * (float)dot + df.y * xf.y);
-    }
-
-    float row_sum = row16_sum_dpp(total_acc);
-    if (b == 15) s_out[(wave_id << 2) + sub_row] = row_sum;
-    __syncthreads();
-
-    if (tid < 64) {
-        int c = tid >> 4;
-        int r = tid & 15;
-        int idx = c * 2048 + base_row + r;
-        float nv = res_hc[idx] + s_out[r] * s_inj[c];
-        res_hc[idx] = nv;
-        float sq = nv * nv;
-        sq += __shfl_xor(sq, 8, 64);
-        sq += __shfl_xor(sq, 4, 64);
-        sq += __shfl_xor(sq, 2, 64);
-        sq += __shfl_xor(sq, 1, 64);
-        if (r == 0) out_part256[(c << 8) + blockIdx.x] = sq;
-        if (r == 1) out_part256[(c << 8) + 128 + blockIdx.x] = 0.0f;
-    }
-}
-
-// T08.3: ssm_out/qsa_out 16 righe/WG (grid(128), block(256)) con s_xqs condiviso e zero atomiche
-extern "C" __global__ __launch_bounds__(256, 4)
-void q5_soa_gemv_sdot4_hc_lds_16r_p256(
-    const uint4*        __restrict__ w_qs,
-    const unsigned int* __restrict__ w_qh,
-    const half2*        __restrict__ w_dm,
-    const int*          __restrict__ x_qs,
-    const half2*        __restrict__ x_ds,
-    const float*        __restrict__ inject,
-    float*              __restrict__ res_hc,
-    int rows,
-    int k_blocks,
-    float*              __restrict__ out_part256
-) {
-    __shared__ int   s_xqs[128 * 8];
-    __shared__ half2 s_xds[128];
-    __shared__ float s_out[16];
-    __shared__ float s_inj[4];
-
-    int tid = threadIdx.x;
-    int wave_id = tid >> 6;
-    int lane_id = tid & 63;
-
-    ((int4*)s_xqs)[tid] = ((const int4*)x_qs)[tid];
-    if (tid < 128) s_xds[tid] = x_ds[tid];
-    if (tid < 4)   s_inj[tid] = 2.0f * fast_sigmoid(inject[tid]);
-    __syncthreads();
-
-    int base_row = blockIdx.x << 4;
-    int r0 = base_row + (wave_id << 2);
-    int b0 = lane_id ^ ((r0 & 15) << 2);
-    int b1 = b0 + 64;
-
-    const int* xp0 = s_xqs + (b0 << 3);
-    const int* xp1 = s_xqs + (b1 << 3);
-    float2 xf0 = __half22float2(s_xds[b0]);
-    float2 xf1 = __half22float2(s_xds[b1]);
-    int x0_0 = xp0[0], x0_1 = xp0[1], x0_2 = xp0[2], x0_3 = xp0[3];
-    int x0_4 = xp0[4], x0_5 = xp0[5], x0_6 = xp0[6], x0_7 = xp0[7];
-    int x1_0 = xp1[0], x1_1 = xp1[1], x1_2 = xp1[2], x1_3 = xp1[3];
-    int x1_4 = xp1[4], x1_5 = xp1[5], x1_6 = xp1[6], x1_7 = xp1[7];
-
-    #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        int ra = r0 + (p << 1);
-        int rb = ra + 1;
-        size_t roa = (size_t)ra * (size_t)k_blocks;
-        size_t rob = (size_t)rb * (size_t)k_blocks;
-
-        uint4 wqa_a = w_qs[roa + b0]; unsigned int qha_a = w_qh[roa + b0]; float2 wfa_a = __half22float2(w_dm[roa + b0]);
-        uint4 wqa_b = w_qs[roa + b1]; unsigned int qha_b = w_qh[roa + b1]; float2 wfa_b = __half22float2(w_dm[roa + b1]);
-        uint4 wqb_a = w_qs[rob + b0]; unsigned int qhb_a = w_qh[rob + b0]; float2 wfb_a = __half22float2(w_dm[rob + b0]);
-        uint4 wqb_b = w_qs[rob + b1]; unsigned int qhb_b = w_qh[rob + b1]; float2 wfb_b = __half22float2(w_dm[rob + b1]);
-
-        int daa = q5_sdot4_regs(wqa_a, qha_a, x0_0, x0_1, x0_2, x0_3, x0_4, x0_5, x0_6, x0_7);
-        int dab = q5_sdot4_regs(wqa_b, qha_b, x1_0, x1_1, x1_2, x1_3, x1_4, x1_5, x1_6, x1_7);
-        float acca = (wfa_a.x * xf0.x * (float)daa + wfa_a.y * xf0.y) + (wfa_b.x * xf1.x * (float)dab + wfa_b.y * xf1.y);
-        float suma = wave64_sum_dpp(acca);
-        if (lane_id == 0) s_out[(wave_id << 2) + (p << 1)] = suma;
-
-        int dba = q5_sdot4_regs(wqb_a, qhb_a, x0_0, x0_1, x0_2, x0_3, x0_4, x0_5, x0_6, x0_7);
-        int dbb = q5_sdot4_regs(wqb_b, qhb_b, x1_0, x1_1, x1_2, x1_3, x1_4, x1_5, x1_6, x1_7);
-        float accb = (wfb_a.x * xf0.x * (float)dba + wfb_a.y * xf0.y) + (wfb_b.x * xf1.x * (float)dbb + wfb_b.y * xf1.y);
-        float sumb = wave64_sum_dpp(accb);
-        if (lane_id == 0) s_out[(wave_id << 2) + (p << 1) + 1] = sumb;
-    }
-    __syncthreads();
-
-    if (tid < 64) {
-        int c = tid >> 4;
-        int r = tid & 15;
-        int idx = c * 2048 + base_row + r;
-        float nv = res_hc[idx] + s_out[r] * s_inj[c];
-        res_hc[idx] = nv;
-        float sq = nv * nv;
-        sq += __shfl_xor(sq, 8, 64);
-        sq += __shfl_xor(sq, 4, 64);
-        sq += __shfl_xor(sq, 2, 64);
-        sq += __shfl_xor(sq, 1, 64);
-        if (r == 0) out_part256[(c << 8) + blockIdx.x] = sq;
-        if (r == 1) out_part256[(c << 8) + 128 + blockIdx.x] = 0.0f;
     }
 }

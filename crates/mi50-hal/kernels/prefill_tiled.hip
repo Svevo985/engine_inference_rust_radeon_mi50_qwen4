@@ -5686,3 +5686,348 @@ void qsa_k_ring_update_tail(
         k_raw_ring[slot * 128 + tid] = k_raw_batch[(size_t)t * 128 + tid];
     }
 }
+
+
+// ============================================================================
+// T16: Prefill Optimizations (Zero-Bank-Conflict uint4 GDN v3 + Sparse Tile8 -1-Barrier + Paged Dense-4Tok)
+// ============================================================================
+
+// T16-A: GDN State Update v3: Zero LDS bank conflicts (float2[16][4][16]) + coalesced uint4 state_m load/store
+extern "C" __global__ __launch_bounds__(256, 3)
+void gdn_state_update_batch_v3(
+    const float* __restrict__ q_batch,
+    const float* __restrict__ k_batch,
+    const float* __restrict__ v_batch,
+    const float* __restrict__ beta_batch,
+    const float* __restrict__ gate_batch,
+    half*        __restrict__ state_m,
+    int                       B,
+    float*       __restrict__ oval_qkv
+) {
+    __shared__ float2 s_k2[16][4][16]; // 8 KB (0 bank conflicts su q_col=0..15)
+    __shared__ float2 s_q2[16][4][16]; // 8 KB
+    __shared__ float  s_v[16][16];     // 1 KB
+    __shared__ float  s_dec[16];
+    __shared__ float  s_bet[16];
+
+    int h = blockIdx.x;
+    int tid = threadIdx.x;
+    int j_base = blockIdx.y << 4;
+    int j = j_base + (tid >> 4);
+    int q_col = tid & 15;
+    int hk = h & 15;
+
+    uint4* M_row4 = (uint4*)(state_m + ((size_t)h * 128 + j) * 128) + q_col;
+    uint4 u_init = *M_row4;
+    const half2* h_init = (const half2*)&u_init;
+    float2 m_reg[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) m_reg[i] = __half22float2(h_init[i]);
+
+    for (int t0 = 0; t0 < B; t0 += 16) {
+        int rem = B - t0;
+        if (rem > 16) rem = 16;
+
+        for (int idx = tid; idx < rem * 64; idx += 256) {
+            int tt = idx >> 6;
+            int d2 = idx & 63;
+            int col = d2 >> 2;
+            int sub = d2 & 3;
+            size_t t = (size_t)(t0 + tt);
+            s_k2[tt][sub][col] = ((const float2*)(k_batch + t * 2048 + hk * 128))[d2];
+            s_q2[tt][sub][col] = ((const float2*)(q_batch + t * 2048 + hk * 128))[d2];
+        }
+        if (tid < rem * 16) {
+            int tt = tid >> 4;
+            int r  = tid & 15;
+            s_v[tt][r] = v_batch[(size_t)(t0 + tt) * 4096 + h * 128 + j_base + r];
+        }
+        if (tid < rem) {
+            size_t t = (size_t)(t0 + tid);
+            s_dec[tid] = __expf(gate_batch[t * 32 + h]);
+            s_bet[tid] = beta_batch[t * 32 + h];
+        }
+        __syncthreads();
+
+        for (int tt = 0; tt < rem; ++tt) {
+            float decay = s_dec[tt];
+            float beta  = s_bet[tt];
+            float vj    = s_v[tt][tid >> 4];
+
+            float mk = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                m_reg[i].x *= decay;
+                m_reg[i].y *= decay;
+                float2 kv = s_k2[tt][i][q_col];
+                mk += m_reg[i].x * kv.x + m_reg[i].y * kv.y;
+            }
+            mk += __shfl_xor(mk, 1, 64);
+            mk += __shfl_xor(mk, 2, 64);
+            mk += __shfl_xor(mk, 4, 64);
+            mk += __shfl_xor(mk, 8, 64);
+
+            float delta = (vj - mk) * beta;
+            float mq = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 kv = s_k2[tt][i][q_col];
+                float2 qv = s_q2[tt][i][q_col];
+                m_reg[i].x += delta * kv.x;
+                m_reg[i].y += delta * kv.y;
+                mq += m_reg[i].x * qv.x + m_reg[i].y * qv.y;
+            }
+            mq += __shfl_xor(mq, 1, 64);
+            mq += __shfl_xor(mq, 2, 64);
+            mq += __shfl_xor(mq, 4, 64);
+            mq += __shfl_xor(mq, 8, 64);
+
+            if (q_col == 0) oval_qkv[(size_t)(t0 + tt) * 12288 + h * 128 + j] = mq * 0.0883883476f;
+        }
+        __syncthreads();
+    }
+
+    half2 h_out[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) h_out[i] = __float22half2_rn(m_reg[i]);
+    *M_row4 = *(const uint4*)h_out;
+}
+
+// T16-B: QSA Flash Prefill GQA-8 sparse 8-split (Grid: (2, 8, B)) + ZERO first __syncthreads (eliminates s_p barrier!)
+extern "C" __global__ __launch_bounds__(512, 2)
+void qsa_flash_prefill_gqa8_tile8_batch(
+    const float* __restrict__ q_batch,
+    const half*  __restrict__ k_cache,
+    const half*  __restrict__ v_cache,
+    const int*   __restrict__ sel_batch,
+    int                       start_pos,
+    float*       __restrict__ part_m,
+    float*       __restrict__ part_l,
+    float*       __restrict__ part_acc,
+    const int*   __restrict__ page_table
+) {
+    __shared__ half s_k[16][256]; // 8 KB
+    __shared__ half s_v[16][256]; // 8 KB
+
+    int kv = blockIdx.x;
+    int s  = blockIdx.y; // 0..7
+    int t  = blockIdx.z;
+    int tid = threadIdx.x;
+    int h_loc = tid >> 6;
+    int lane  = tid & 63;
+    int h = (kv << 3) + h_loc;
+    int d0 = lane << 2;
+
+    int pos = start_pos + t;
+    int n_sel = (pos < 2048) ? (pos + 1) : ((((pos + 1) & 3) == 0) ? 2048 : (2044 + ((pos + 1) & 3)));
+
+    const float* qh = q_batch + (size_t)t * 4096 + h * 256 + d0;
+    float q0 = qh[0], q1 = qh[1], q2 = qh[2], q3 = qh[3];
+
+    int chunk = (n_sel + 7) >> 3;
+    int start = s * chunk;
+    int end = start + chunk; if (end > n_sel) end = n_sel;
+
+    float m_max = -1e30f, l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const float kq_scale = 0.0625f;
+    const int* sel_idxs = sel_batch + (size_t)t * 2048;
+
+    int u_ld = tid >> 5;
+    int dh_ld = (tid & 31) << 3;
+
+    for (int i = start; i < end; i += 16) {
+        int cnt = end - i;
+        if (cnt > 16) cnt = 16;
+
+        if (u_ld < cnt) {
+            int p = paged_kv_pos_pt(page_table, sel_idxs[i + u_ld]);
+            *(uint4*)(&s_k[u_ld][dh_ld]) = *(const uint4*)(k_cache + ((size_t)p * 2 + kv) * 256 + dh_ld);
+            *(uint4*)(&s_v[u_ld][dh_ld]) = *(const uint4*)(v_cache + ((size_t)p * 2 + kv) * 256 + dh_ld);
+        }
+        __syncthreads();
+
+        int u = 0;
+        for (; u + 3 < cnt; u += 4) {
+            float sc[4];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 kf01 = __half22float2(*(const half2*)(&s_k[u + k][d0]));
+                float2 kf23 = __half22float2(*(const half2*)(&s_k[u + k][d0 + 2]));
+                float qk = q0 * kf01.x + q1 * kf01.y + q2 * kf23.x + q3 * kf23.y;
+                sc[k] = wave64_sum_dpp_pt(qk) * kq_scale;
+            }
+            float m4 = fmaxf(fmaxf(sc[0], sc[1]), fmaxf(sc[2], sc[3]));
+            float m_new = fmaxf(m_max, m4);
+            float alpha = __expf(m_max - m_new);
+            float p0 = __expf(sc[0] - m_new);
+            float p1 = __expf(sc[1] - m_new);
+            float p2 = __expf(sc[2] - m_new);
+            float p3 = __expf(sc[3] - m_new);
+            l_sum = l_sum * alpha + (p0 + p1 + p2 + p3);
+            float2 v0a = __half22float2(*(const half2*)(&s_v[u + 0][d0]));
+            float2 v0b = __half22float2(*(const half2*)(&s_v[u + 0][d0 + 2]));
+            float2 v1a = __half22float2(*(const half2*)(&s_v[u + 1][d0]));
+            float2 v1b = __half22float2(*(const half2*)(&s_v[u + 1][d0 + 2]));
+            float2 v2a = __half22float2(*(const half2*)(&s_v[u + 2][d0]));
+            float2 v2b = __half22float2(*(const half2*)(&s_v[u + 2][d0 + 2]));
+            float2 v3a = __half22float2(*(const half2*)(&s_v[u + 3][d0]));
+            float2 v3b = __half22float2(*(const half2*)(&s_v[u + 3][d0 + 2]));
+            a0 = a0 * alpha + (p0 * v0a.x + p1 * v1a.x + p2 * v2a.x + p3 * v3a.x);
+            a1 = a1 * alpha + (p0 * v0a.y + p1 * v1a.y + p2 * v2a.y + p3 * v3a.y);
+            a2 = a2 * alpha + (p0 * v0b.x + p1 * v1b.x + p2 * v2b.x + p3 * v3b.x);
+            a3 = a3 * alpha + (p0 * v0b.y + p1 * v1b.y + p2 * v2b.y + p3 * v3b.y);
+            m_max = m_new;
+        }
+        for (; u < cnt; ++u) {
+            float2 kf01 = __half22float2(*(const half2*)(&s_k[u][d0]));
+            float2 kf23 = __half22float2(*(const half2*)(&s_k[u][d0 + 2]));
+            float qk = q0 * kf01.x + q1 * kf01.y + q2 * kf23.x + q3 * kf23.y;
+            float score = wave64_sum_dpp_pt(qk) * kq_scale;
+            float m_new = fmaxf(m_max, score);
+            float alpha = __expf(m_max - m_new);
+            float p = __expf(score - m_new);
+            float2 vf01 = __half22float2(*(const half2*)(&s_v[u][d0]));
+            float2 vf23 = __half22float2(*(const half2*)(&s_v[u][d0 + 2]));
+            l_sum = l_sum * alpha + p;
+            a0 = a0 * alpha + p * vf01.x;
+            a1 = a1 * alpha + p * vf01.y;
+            a2 = a2 * alpha + p * vf23.x;
+            a3 = a3 * alpha + p * vf23.y;
+            m_max = m_new;
+        }
+        __syncthreads();
+    }
+
+    size_t out_i = ((size_t)t * 16 + h) * 8 + s;
+    part_m[out_i] = m_max;
+    part_l[out_i] = l_sum;
+    float* pa = part_acc + out_i * 256 + d0;
+    pa[0] = a0; pa[1] = a1; pa[2] = a2; pa[3] = a3;
+}
+
+// T16-C: QSA Flash Prefill denso Paged KV 4-token x 8-head (<2048 token) -> 2x meno traffico KV rispetto a 2tok!
+extern "C" __global__ __launch_bounds__(512, 2)
+void qsa_flash_prefill_dense_4tok_paged_batch(
+    const float* __restrict__ q_batch,
+    const half*  __restrict__ k_cache,
+    const half*  __restrict__ v_cache,
+    int                       start_pos,
+    int                       B,
+    float*       __restrict__ part_m,
+    float*       __restrict__ part_l,
+    float*       __restrict__ part_acc,
+    const int*   __restrict__ page_table
+) {
+    __shared__ half s_k[16][256];
+    __shared__ half s_v[16][256];
+
+    int kv = blockIdx.x;
+    int s  = blockIdx.y;
+    int tb = (int)blockIdx.z * 4;
+
+    int tid = threadIdx.x;
+    int h_loc = tid >> 6;
+    int lane  = tid & 63;
+    int h = (kv << 3) + h_loc;
+    int d0 = lane << 2;
+
+    int n_tok = B - tb;
+    if (n_tok > 4) n_tok = 4;
+    int max_end = start_pos + tb + n_tok;
+
+    float qv[4][4];
+    float mv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float lv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float av[4][4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (k < n_tok) {
+            const float* qh = q_batch + (size_t)(tb + k) * 4096 + h * 256 + d0;
+            qv[k][0] = qh[0]; qv[k][1] = qh[1]; qv[k][2] = qh[2]; qv[k][3] = qh[3];
+        } else {
+            qv[k][0] = qv[k][1] = qv[k][2] = qv[k][3] = 0.0f;
+        }
+        av[k][0] = av[k][1] = av[k][2] = av[k][3] = 0.0f;
+    }
+
+    int chunk = (max_end + 7) >> 3;
+    int start = s * chunk;
+    int end = start + chunk; if (end > max_end) end = max_end;
+    int pos0 = start_pos + tb;
+    const float kq_scale = 0.0625f;
+    int u_ld = tid >> 5;
+    int dh_ld = (tid & 31) << 3;
+
+    for (int i = start; i < end; i += 16) {
+        int cnt = end - i;
+        if (cnt > 16) cnt = 16;
+
+        if (u_ld < cnt) {
+            int p = paged_kv_pos_pt(page_table, i + u_ld);
+            *(uint4*)(&s_k[u_ld][dh_ld]) = *(const uint4*)(k_cache + ((size_t)p * 2 + kv) * 256 + dh_ld);
+            *(uint4*)(&s_v[u_ld][dh_ld]) = *(const uint4*)(v_cache + ((size_t)p * 2 + kv) * 256 + dh_ld);
+        }
+        __syncthreads();
+
+        bool all_causal = (i + cnt - 1 <= pos0) && (n_tok == 4);
+        if (all_causal) {
+            for (int u = 0; u < cnt; ++u) {
+                float2 kf01 = __half22float2(*(const half2*)(&s_k[u][d0]));
+                float2 kf23 = __half22float2(*(const half2*)(&s_k[u][d0 + 2]));
+                float2 vf01 = __half22float2(*(const half2*)(&s_v[u][d0]));
+                float2 vf23 = __half22float2(*(const half2*)(&s_v[u][d0 + 2]));
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float qk = qv[k][0] * kf01.x + qv[k][1] * kf01.y + qv[k][2] * kf23.x + qv[k][3] * kf23.y;
+                    float sc = wave64_sum_dpp_pt(qk) * kq_scale;
+                    float mn = fmaxf(mv[k], sc);
+                    float al = __expf(mv[k] - mn);
+                    float pr = __expf(sc - mn);
+                    lv[k] = lv[k] * al + pr;
+                    av[k][0] = av[k][0] * al + pr * vf01.x;
+                    av[k][1] = av[k][1] * al + pr * vf01.y;
+                    av[k][2] = av[k][2] * al + pr * vf23.x;
+                    av[k][3] = av[k][3] * al + pr * vf23.y;
+                    mv[k] = mn;
+                }
+            }
+        } else {
+            for (int u = 0; u < cnt; ++u) {
+                int p_kv = i + u;
+                float2 kf01 = __half22float2(*(const half2*)(&s_k[u][d0]));
+                float2 kf23 = __half22float2(*(const half2*)(&s_k[u][d0 + 2]));
+                float2 vf01 = __half22float2(*(const half2*)(&s_v[u][d0]));
+                float2 vf23 = __half22float2(*(const half2*)(&s_v[u][d0 + 2]));
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    if (k < n_tok && p_kv <= (pos0 + k)) {
+                        float qk = qv[k][0] * kf01.x + qv[k][1] * kf01.y + qv[k][2] * kf23.x + qv[k][3] * kf23.y;
+                        float sc = wave64_sum_dpp_pt(qk) * kq_scale;
+                        float mn = fmaxf(mv[k], sc);
+                        float al = __expf(mv[k] - mn);
+                        float pr = __expf(sc - mn);
+                        lv[k] = lv[k] * al + pr;
+                        av[k][0] = av[k][0] * al + pr * vf01.x;
+                        av[k][1] = av[k][1] * al + pr * vf01.y;
+                        av[k][2] = av[k][2] * al + pr * vf23.x;
+                        av[k][3] = av[k][3] * al + pr * vf23.y;
+                        mv[k] = mn;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (k < n_tok) {
+            size_t out_i = ((size_t)(tb + k) * 16 + h) * 8 + s;
+            part_m[out_i] = mv[k];
+            part_l[out_i] = lv[k];
+            float* pa = part_acc + out_i * 256 + d0;
+            pa[0] = av[k][0]; pa[1] = av[k][1]; pa[2] = av[k][2]; pa[3] = av[k][3];
+        }
+    }
+}

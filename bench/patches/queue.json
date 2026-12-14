@@ -1,0 +1,50 @@
+[
+  {
+    "id": "T13-RECOVER-PLE-OVERLAP-BALLOT",
+    "desc": "T13 Recovery: graph_layer0/CPU PLE async overlap + L3 4MiB pre-faulted PleHotCache + seq_hybrid __ballot + profile_token",
+    "patch_file": "bench/patches/T13_recover_ple_overlap_ballot.patch",
+    "mode": "recover",
+    "target": "decode",
+    "parallel": 4
+  },
+  {
+    "id": "T14-60CU-EXACT-DECODE",
+    "desc": "T14 Decode: coalesced uint4 GDN gdn_conv_and_state_step_q8_g_v2 (idx4<<3, 4x meno transazioni VMEM, 0 spill)",
+    "patch_file": "bench/patches/T14_60cu_decode_opt.patch",
+    "mode": "opt",
+    "target": "decode",
+    "parallel": 4
+  },
+  {
+    "id": "T15-MB-SEQ4-60CU-GDNVEC",
+    "desc": "T15 Multi-Agent B<=4 & PLD seq4: coalesced uint4 GDN mb_v2 & seq4_v2 (idx4<<3, 0 spill)",
+    "patch_file": "bench/patches/T15_mb_seq4_60cu_gdn_vec.patch",
+    "mode": "opt",
+    "target": "multi",
+    "parallel": 4
+  },
+  {
+    "id": "T16-PREFILL-FLASH-GDNV3",
+    "desc": "T16 Prefill: bank-free uint4 GDN state v3 + sparse tile8 (-1 barrier) + paged dense 4-tok flash",
+    "patch_file": "bench/patches/T16_prefill_flash_gdn_opt.patch",
+    "mode": "opt",
+    "target": "prefill",
+    "parallel": 4
+  },
+  {
+    "id": "T17-MOE-DOWN-PREFETCH",
+    "desc": "T17 Decode: moe_down_sdot4_hc_q5_p256_v2 LDS staging mid_qs/exp_ids + software prefetch k+1 (0 spill)",
+    "patch_file": "bench/patches/T17_moe_down_prefetch.patch",
+    "mode": "opt",
+    "target": "decode",
+    "parallel": 4
+  },
+  {
+    "id": "T18-ROUTER64-QSA512-DECODE",
+    "desc": "T18 Decode: 64-WG fused router (1 expert/wave + prefetch) + 512-thr 8-wave QSA dense 1step page-cached _nxt",
+    "patch_file": "bench/patches/T18_router64_qsa512_decode.patch",
+    "mode": "opt",
+    "target": "decode",
+    "parallel": 4
+  }
+]

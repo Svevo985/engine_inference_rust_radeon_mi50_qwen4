@@ -1549,45 +1549,127 @@ fn run_gpu_scheduler(
         }
         decode_steps_since_prefill += 1;
 
-        // Passo di decode sincrono su tutti gli slot attivi (M=1 single-slot HIP Graph o M>=2 batched HIP Graph)
+        // Passo di decode sincrono su tutti gli slot attivi (M=1 single-slot HIP Graph / PLD K=3 o M>=2 batched HIP Graph)
         if active.len() == 1 {
             let s = &mut active[0];
             let mut keep = true;
-            match engine.forward_token_slot(s.slot_id, s.next_tok, s.pos) {
-                Ok(greedy) => {
-                    s.fed_gen.push(s.next_tok);
-                    s.pos += 1;
-                    s.step += 1;
-                    if s.api == ApiKind::AnthropicMessages {
-                        s.sampling.inside_thinking = s.sampling.inside_thinking && s.anthropic_sse.is_thinking();
-                    }
-                    match sample_engine_token_at(
-                        engine,
-                        None,
-                        greedy,
-                        &s.sampling,
-                        &s.history_gen,
-                        s.think_steps,
-                        &mut s.guard,
-                        &mut s.rng,
-                        logits_host,
-                    ) {
-                        Ok(o) => {
-                            s.outcome = o;
-                            s.next_tok = s.outcome.token;
-                            keep = emit_active_step(s, tok, im_end_id, eot_id);
+            let can_pld = ((s.pos + 3) < 2048 || s.pos >= 2048)
+                && ((s.pos as usize) + 4) < engine.slot_max_ctx
+                && s.step + 4 < s.max_gen;
+            let pld_draft = if can_pld {
+                find_pld_draft3(&s.cache_keys, &s.fed_gen, s.next_tok)
+            } else {
+                None
+            };
+
+            if let Some([d1, d2, d3]) = pld_draft {
+                let pre_pos = s.pos;
+                let tokens = [s.next_tok, d1, d2, d3];
+                match engine.forward_verify_pld4_slot(s.slot_id, tokens, pre_pos) {
+                    Ok((greedies, pre_p1, pre_p2, pre_rp)) => {
+                        let mut accepted = 0usize;
+                        for bi in 0..4 {
+                            s.fed_gen.push(tokens[bi]);
+                            s.pos += 1;
+                            s.step += 1;
+                            accepted += 1;
+                            if s.api == ApiKind::AnthropicMessages {
+                                s.sampling.inside_thinking = s.sampling.inside_thinking && s.anthropic_sse.is_thinking();
+                            }
+                            match sample_engine_token_at(
+                                engine,
+                                Some(bi),
+                                greedies[bi],
+                                &s.sampling,
+                                &s.history_gen,
+                                s.think_steps,
+                                &mut s.guard,
+                                &mut s.rng,
+                                logits_host,
+                            ) {
+                                Ok(o) => {
+                                    s.outcome = o;
+                                    s.next_tok = s.outcome.token;
+                                    keep = emit_active_step(s, tok, im_end_id, eot_id);
+                                    if !keep || bi == 3 || s.next_tok != tokens[bi + 1] {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("[qwen4-server] ERR pld sample slot={}: {}", s.slot_id, e);
+                                    s.decode_err = true;
+                                    keep = false;
+                                    break;
+                                }
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("[qwen4-server] ERR sample slot={}: {}", s.slot_id, e);
+                        if let Err(e) = engine.rollback_pld4_slot(
+                            s.slot_id, accepted, tokens, pre_pos, pre_p1, pre_p2, pre_rp
+                        ) {
+                            eprintln!("[qwen4-server] ERR pld rollback slot={}: {}", s.slot_id, e);
                             s.decode_err = true;
                             keep = false;
                         }
+                        if keep && (s.pos as usize) >= 512 && (pre_pos as usize) / 512 != (s.pos as usize) / 512 {
+                            let mut ckpt_keys = Vec::with_capacity(s.cache_keys.len() + s.fed_gen.len());
+                            ckpt_keys.extend_from_slice(&s.cache_keys);
+                            ckpt_keys.extend_from_slice(&s.fed_gen);
+                            if ckpt_keys.len() == s.pos as usize {
+                                cache.save_slot_checkpoint(engine, s.slot_id, &ckpt_keys, false, false);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[qwen4-server] ERR forward_verify_pld4 slot={} at {}: {}", s.slot_id, s.pos, e);
+                        s.decode_err = true;
+                        keep = false;
                     }
                 }
-                Err(e) => {
-                    eprintln!("[qwen4-server] ERR forward_token slot={} at {}: {}", s.slot_id, s.pos, e);
-                    s.decode_err = true;
-                    keep = false;
+            } else {
+                match engine.forward_token_slot(s.slot_id, s.next_tok, s.pos) {
+                    Ok(greedy) => {
+                        s.fed_gen.push(s.next_tok);
+                        s.pos += 1;
+                        s.step += 1;
+                        if s.api == ApiKind::AnthropicMessages {
+                            s.sampling.inside_thinking = s.sampling.inside_thinking && s.anthropic_sse.is_thinking();
+                        }
+                        match sample_engine_token_at(
+                            engine,
+                            None,
+                            greedy,
+                            &s.sampling,
+                            &s.history_gen,
+                            s.think_steps,
+                            &mut s.guard,
+                            &mut s.rng,
+                            logits_host,
+                        ) {
+                            Ok(o) => {
+                                s.outcome = o;
+                                s.next_tok = s.outcome.token;
+                                keep = emit_active_step(s, tok, im_end_id, eot_id);
+                                if keep && (s.pos as usize) >= 512 && (s.pos as usize) % 512 == 0 {
+                                    let mut ckpt_keys = Vec::with_capacity(s.cache_keys.len() + s.fed_gen.len());
+                                    ckpt_keys.extend_from_slice(&s.cache_keys);
+                                    ckpt_keys.extend_from_slice(&s.fed_gen);
+                                    if ckpt_keys.len() == s.pos as usize {
+                                        cache.save_slot_checkpoint(engine, s.slot_id, &ckpt_keys, false, false);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[qwen4-server] ERR sample slot={}: {}", s.slot_id, e);
+                                s.decode_err = true;
+                                keep = false;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[qwen4-server] ERR forward_token slot={} at {}: {}", s.slot_id, s.pos, e);
+                        s.decode_err = true;
+                        keep = false;
+                    }
                 }
             }
             if !keep {
@@ -1622,6 +1704,13 @@ fn run_gpu_scheduler(
                                 s.next_tok = s.outcome.token;
                                 if !emit_active_step(s, tok, im_end_id, eot_id) {
                                     finished_rev.push(bi);
+                                } else if (s.pos as usize) >= 512 && (s.pos as usize) % 512 == 0 {
+                                    let mut ckpt_keys = Vec::with_capacity(s.cache_keys.len() + s.fed_gen.len());
+                                    ckpt_keys.extend_from_slice(&s.cache_keys);
+                                    ckpt_keys.extend_from_slice(&s.fed_gen);
+                                    if ckpt_keys.len() == s.pos as usize {
+                                        cache.save_slot_checkpoint(engine, s.slot_id, &ckpt_keys, false, false);
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1647,6 +1736,49 @@ fn run_gpu_scheduler(
             }
         }
     }
+}
+
+/// T12.3: Cerca l'ultimo 4-gram `[a, b, c, next_tok]` negli ultimi 4096 token del contesto per proporre K=3 draft lossless.
+fn find_pld_draft3(cache_keys: &[i32], fed_gen: &[i32], next_tok: i32) -> Option<[i32; 3]> {
+    let total_prev = cache_keys.len() + fed_gen.len();
+    if total_prev < 3 {
+        return None;
+    }
+    let get_prev = |offset_from_end: usize| -> i32 {
+        if offset_from_end < fed_gen.len() {
+            fed_gen[fed_gen.len() - 1 - offset_from_end]
+        } else {
+            let rem = offset_from_end - fed_gen.len();
+            cache_keys[cache_keys.len() - 1 - rem]
+        }
+    };
+    let a = get_prev(2);
+    let b = get_prev(1);
+    let c = get_prev(0);
+
+    // Prima cerca in fed_gen (risposta corrente), poi negli ultimi 4096 token di cache_keys
+    if fed_gen.len() >= 7 {
+        let mut i = fed_gen.len() - 7;
+        loop {
+            if fed_gen[i] == a && fed_gen[i + 1] == b && fed_gen[i + 2] == c && fed_gen[i + 3] == next_tok {
+                return Some([fed_gen[i + 4], fed_gen[i + 5], fed_gen[i + 6]]);
+            }
+            if i == 0 { break; }
+            i -= 1;
+        }
+    }
+    if cache_keys.len() >= 7 {
+        let start = cache_keys.len().saturating_sub(4096);
+        let mut i = cache_keys.len() - 7;
+        while i >= start {
+            if cache_keys[i] == a && cache_keys[i + 1] == b && cache_keys[i + 2] == c && cache_keys[i + 3] == next_tok {
+                return Some([cache_keys[i + 4], cache_keys[i + 5], cache_keys[i + 6]]);
+            }
+            if i == 0 { break; }
+            i -= 1;
+        }
+    }
+    None
 }
 
 fn parse_stops(req_json: &Json) -> Vec<String> {
@@ -1795,6 +1927,17 @@ fn handle_client(
         .get("thinking")
         .and_then(|t| t.get("budget_tokens"))
         .and_then(|v| v.as_usize())
+        .or_else(|| {
+            req_json
+                .get("reasoning_effort")
+                .and_then(|v| v.as_str())
+                .and_then(|eff| match eff {
+                    "low" => Some(160),
+                    "medium" => Some(450),
+                    "high" => Some(1100),
+                    _ => None,
+                })
+        })
         .or(defaults.thinking_budget);
     let thinking_budget = if plan.enable_thinking {
         explicit_think_budget.map(|b| b.min((max_tokens * 3 / 4).max(1024)))

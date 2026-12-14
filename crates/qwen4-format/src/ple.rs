@@ -1,9 +1,46 @@
 use crate::gguf::GgufModel;
 use crate::quants::{dequantize_row, ggml_type_block_size};
+use std::sync::Mutex;
 
 #[cfg(target_os = "linux")]
 extern "C" {
     fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+}
+
+const HOT_CACHE_SLOTS: usize = 512; // 512 * 2048 * 4B = 4 MiB L3-resident N-gram cache (pre-faulted)
+
+struct PleHotCache {
+    keys: Vec<u64>,
+    vals: Vec<f32>,
+    stride: usize,
+}
+
+impl PleHotCache {
+    fn new(stride: usize) -> Self {
+        let mut vals = vec![0.0f32; HOT_CACHE_SLOTS * stride];
+        for i in (0..vals.len()).step_by(1024) {
+            vals[i] = 0.0;
+        }
+        Self {
+            keys: vec![u64::MAX; HOT_CACHE_SLOTS],
+            vals,
+            stride,
+        }
+    }
+
+    #[inline]
+    fn hash_key(t0: i32, p1: i32, p2: i32) -> (u64, usize) {
+        let mut h = (t0 as u32 as u64).wrapping_mul(0x9E3779B97F4A7C15);
+        h ^= (p1 as u32 as u64).wrapping_mul(0xBF58476D1CE4E5B9);
+        h ^= (p2 as u32 as u64).wrapping_mul(0x94D049BB133111EB);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58476D1CE4E5B9);
+        h ^= h >> 27;
+        let idx = (h as usize) & (HOT_CACHE_SLOTS - 1);
+        // Reserve u64::MAX as empty sentinel
+        let tag = if h == u64::MAX { u64::MAX - 1 } else { h };
+        (tag, idx)
+    }
 }
 
 pub struct PleEngine<'a> {
@@ -17,6 +54,7 @@ pub struct PleEngine<'a> {
     multipliers: [u64; 3],
     head_offsets: Vec<u64>,
     head_vocab_sizes: Vec<u64>,
+    hot_cache: Mutex<PleHotCache>,
 }
 
 impl<'a> PleEngine<'a> {
@@ -42,17 +80,20 @@ impl<'a> PleEngine<'a> {
             .and_then(|v| v.as_u64_array())
             .expect("Missing ple.head_vocab_sizes");
 
+        let n_heads = head_offsets.len();
+
         Self {
             table_bytes,
             row_bytes,
             ggml_type: info.ggml_type,
             head_dim,
-            n_heads: head_offsets.len(),
+            n_heads,
             eos_token_id,
             image_token_id,
             multipliers: [mults[0], mults[1], mults[2]],
             head_offsets,
             head_vocab_sizes,
+            hot_cache: Mutex::new(PleHotCache::new(n_heads * head_dim)),
         }
     }
 
@@ -94,11 +135,37 @@ impl<'a> PleEngine<'a> {
         out
     }
 
-    /// T03: lookup PLE a zero allocazioni heap su stack [u32; 64] e senza syscall madvise sincrone prima della lettura immediata.
-    /// T03: lookup PLE su stack [u32; 64] (zero alloc) mantenendo MADV_WILLNEED parallelo sui page fault NVMe mmap.
+    #[inline]
+    fn canonical_ngram(&self, t0: i32, prev1: Option<i32>, prev2: Option<i32>) -> (i32, i32, i32) {
+        let mut cut = false;
+        let p1 = match prev1 {
+            Some(v) if !cut && v >= 0 && v != self.eos_token_id => v,
+            _ => {
+                cut = true;
+                self.eos_token_id
+            }
+        };
+        let p2 = match prev2 {
+            Some(v) if !cut && v >= 0 && v != self.eos_token_id => v,
+            _ => self.eos_token_id,
+        };
+        (t0, p1, p2)
+    }
+
+    /// T03 + T12.2: lookup PLE a zero allocazioni heap su stack [u32; 64] con hot-set RAM cache 128 MiB.
     pub fn lookup_f32(&self, t0: i32, prev1: Option<i32>, prev2: Option<i32>, out: &mut [f32]) {
         assert_eq!(out.len(), self.n_heads * self.head_dim);
         assert!(self.n_heads <= 64, "n_heads {} supera stack buffer 64", self.n_heads);
+        let (c0, c1, c2) = self.canonical_ngram(t0, prev1, prev2);
+        let (tag, slot) = PleHotCache::hash_key(c0, c1, c2);
+        {
+            let hc = self.hot_cache.lock().unwrap();
+            if hc.keys[slot] == tag {
+                let off = slot * hc.stride;
+                out.copy_from_slice(&hc.vals[off..off + hc.stride]);
+                return;
+            }
+        }
         let mut idxs = [0u32; 64];
         let slice = &mut idxs[..self.n_heads];
         self.compute_row_indices_into(t0, prev1, prev2, slice);
@@ -121,6 +188,12 @@ impl<'a> PleEngine<'a> {
             let off = (row_idx as usize) * self.row_bytes;
             let src = &self.table_bytes[off..off + self.row_bytes];
             dequantize_row(src, self.ggml_type, &mut out[h * self.head_dim..(h + 1) * self.head_dim]);
+        }
+        if let Ok(mut hc) = self.hot_cache.try_lock() {
+            hc.keys[slot] = tag;
+            let stride = hc.stride;
+            let off = slot * stride;
+            hc.vals[off..off + stride].copy_from_slice(out);
         }
     }
 

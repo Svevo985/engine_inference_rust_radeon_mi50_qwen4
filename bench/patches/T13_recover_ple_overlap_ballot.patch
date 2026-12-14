@@ -1,0 +1,542 @@
+diff --git a/crates/mi50-hal/kernels/seq_hybrid.hip b/crates/mi50-hal/kernels/seq_hybrid.hip
+index 4a1f6d1..8328a51 100644
+--- a/crates/mi50-hal/kernels/seq_hybrid.hip
++++ b/crates/mi50-hal/kernels/seq_hybrid.hip
+@@ -1142,7 +1142,7 @@ void qsa_indexer_prep_g(
+     int w2_hi = __shfl_xor(w2, 2, 64);
+ 
+     int blk_idx = paged_pool_blk_seq(page_table, pos >> 2);
+-    int gb = blk_idx * 4 + (tid >> 5);
++    size_t gb = (size_t)blk_idx * 4 + (tid >> 5);
+     if ((sub32 & 3) == 0) pool_qs[gb * 8 + (sub32 >> 2)] = w2 | (w2_hi << 16);
+     if (sub32 == 0) pool_d[gb] = __float2half(d);
+ }
+@@ -1304,31 +1304,34 @@ void qsa_indexer_cand_filter_g(
+     unsigned int t_low = s_tlow;
+     int chosen_bin = s_chosen_bin;
+     int stride = 60 * 256;
+-    int gid = blockIdx.x * 256 + tid;
+ 
+-    if (chosen_bin == 0) {
+-        for (int b = gid; b < n_pool; b += stride) {
+-            unsigned int u = __float_as_uint(fmaxf(0.0f, scores[b]));
+-            if (u > 0u || b < s_rem_zero + 512) {
+-                int slot = atomicAdd(cand_cnt, 1);
++    for (int b_base = blockIdx.x * 256; b_base < n_pool; b_base += stride) {
++        int b = b_base + tid;
++        unsigned int u = 0u;
++        bool take = false;
++        if (b < n_pool) {
++            u = __float_as_uint(fmaxf(0.0f, scores[b]));
++            if (chosen_bin == 0) {
++                take = (u > 0u || b < s_rem_zero + 512);
++            } else {
++                take = (u >= t_low);
++            }
++        }
++        unsigned long long mask = __ballot(take);
++        if (mask != 0ULL) {
++            int n_wave = __popcll(mask);
++            int base_slot = 0;
++            if ((tid & 63) == 0) base_slot = atomicAdd(cand_cnt, n_wave);
++            base_slot = __shfl(base_slot, 0, 64);
++            if (take) {
++                unsigned long long lt_mask = mask & ((1ULL << (tid & 63)) - 1ULL);
++                int slot = base_slot + __popcll(lt_mask);
+                 if (slot < 16384) {
+                     cand_u[slot] = u;
+                     cand_b[slot] = b;
+                 }
+             }
+         }
+-        return;
+-    }
+-
+-    for (int b = gid; b < n_pool; b += stride) {
+-        unsigned int u = __float_as_uint(fmaxf(0.0f, scores[b]));
+-        if (u >= t_low) {
+-            int slot = atomicAdd(cand_cnt, 1);
+-            if (slot < 16384) {
+-                cand_u[slot] = u;
+-                cand_b[slot] = b;
+-            }
+-        }
+     }
+ }
+ 
+@@ -1599,7 +1602,7 @@ void qsa_idx_k_pool_only_g(
+     int w2_hi = __shfl_xor(w2, 2, 64);
+ 
+     int blk_idx = paged_pool_blk_seq(page_table, pos >> 2);
+-    int gb = blk_idx * 4 + (tid >> 5);
++    size_t gb = (size_t)blk_idx * 4 + (tid >> 5);
+     if ((sub32 & 3) == 0) pool_qs[gb * 8 + (sub32 >> 2)] = w2 | (w2_hi << 16);
+     if (sub32 == 0) pool_d[gb] = __float2half(d);
+ }
+diff --git a/crates/qwen4-core/src/engine.rs b/crates/qwen4-core/src/engine.rs
+index eeb00d7..f681cf3 100644
+--- a/crates/qwen4-core/src/engine.rs
++++ b/crates/qwen4-core/src/engine.rs
+@@ -1088,6 +1088,8 @@ impl<'a> Qwen4Engine<'a> {
+         let mut t_moe_gu = 0.0f64;
+         let mut t_moe_down = 0.0f64;
+ 
++        self.ensure_slot_pages_for_write(0, pos as usize, 1)?;
++        self.sync_page_table()?;
+         let e0 = Event::new()?;
+         let e1 = Event::new()?;
+         let ev_step = |acc: &mut f64, f: &mut dyn FnMut() -> mi50_hal::Result<()>| -> mi50_hal::Result<()> {
+@@ -1099,24 +1101,33 @@ impl<'a> Qwen4Engine<'a> {
+             Ok(())
+         };
+ 
+-        let mut emb = vec![0.0f32; 2048];
+-        let off = (token as usize) * self.tok_embd_row_bytes;
+-        dequantize_row(&self.tok_embd_bytes[off..off + self.tok_embd_row_bytes], self.tok_embd_type, &mut emb);
+-        self.d_emb_2048.copy_from_host(&emb, &self.stream)?;
+-        let (mut pe, mut pr) = (self.d_emb_2048.ptr, self.d_res_hc.ptr);
++        self.d_tok_id.copy_from_host(&[token], &self.stream)?;
++        let (mut p_tokq8, mut p_tokid, mut pr, mut psq) = (
++            self.d_tok_embd_q8.ptr, self.d_tok_id.ptr, self.d_res_hc.ptr, self.d_hc_sumsq.ptr
++        );
+         unsafe {
+-            self.fn_embed_init.launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+-                &mut pe as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
++            self.fn_embed_init_tok_q8_p256.launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                &mut p_tokq8 as *mut _ as *mut c_void, &mut p_tokid as *mut _ as *mut c_void,
++                &mut pr as *mut _ as *mut c_void, &mut psq as *mut _ as *mut c_void,
+             ])?;
+         }
++        let is_dense = pos < 2048;
++        {
++            let n_sel = if is_dense { pos + 1 } else if ((pos + 1) & 3) == 0 { 2048 } else { 2044 + ((pos + 1) & 3) };
++            let n_split = if is_dense { ((n_sel + 63) / 64).clamp(1, 16) } else { ((n_sel + 63) / 64).clamp(1, 32) };
++            let blk0_tyx = self.pos_tyx_history[(pos & !3) as usize];
++            let st_slice = self.h_state_pinned.as_slice_mut::<i32>(9);
++            st_slice.copy_from_slice(&[pos, pos % 3, pos % 9, n_sel, n_split, pos, blk0_tyx[0], blk0_tyx[1], blk0_tyx[2]]);
++            self.d_step_state.copy_from_host(st_slice, &self.stream)?;
++        }
++        let mut pstate = self.d_step_state.ptr;
+         let mut ssm_idx = 0usize;
+         let mut qsa_idx = 0usize;
+-        let hist_pos = pos % 3;
+ 
+         for (il, layer) in self.layers.iter().enumerate() {
+             let _ = il;
+             ev_step(&mut t_hc, &mut || unsafe {
+-                self.run_hc_mix(layer.hc_attn.norm.ptr, &layer.hc_attn.down_inject, &layer.hc_attn.up, true)
++                self.run_hc_mix_sq(layer.hc_attn.norm.ptr, &layer.hc_attn.down_inject, &layer.hc_attn.up, true)
+             })?;
+             let (mut pqs, mut pds, mut pc) = (self.d_q8_qs.ptr, self.d_q8_ds.ptr, self.d_cur_f32.ptr);
+             match &layer.attn {
+@@ -1127,47 +1138,46 @@ impl<'a> Qwen4Engine<'a> {
+                         self.gemv_tb(&ssm.qkv_gate, pc, pqs, pds, pqkv, 12288, 2048)?;
+                         self.gemv_tb(&ssm.beta_alpha, pc, pqs, pds, pba, 64, 2048)
+                     })?;
+-                    let (mut cw, mut dt, mut sa, mut ch, mut hp) = (ssm.conv1d.ptr, ssm.dt_bias.ptr, ssm.ssm_a.ptr, self.ssm_conv_states[ssm_idx].ptr, hist_pos);
+-                    let (mut pq, mut pk, mut pv, mut pb, mut pg) = (self.d_q_ssm.ptr, self.d_k_ssm.ptr, self.d_v_ssm.ptr, self.d_beta_32.ptr, self.d_gate_32.ptr);
+-                    ev_step(&mut t_gdn_conv, &mut || unsafe {
+-                        self.fn_gdn_conv.launch((64, 1, 1), (128, 1, 1), 0, &self.stream, &mut [
++                    let (mut cw, mut dt, mut sa, mut ch) = (ssm.conv1d.ptr, ssm.dt_bias.ptr, ssm.ssm_a.ptr, self.ssm_conv_states[ssm_idx].ptr);
++                    let (mut sn, mut sm) = (ssm.ssm_norm.ptr, self.ssm_m_states[ssm_idx].ptr);
++                    let (mut psqs, mut psds) = (self.d_ssm_qs.ptr, self.d_ssm_ds.ptr);
++                    let _ = &mut t_gdn_conv;
++                    ev_step(&mut t_gdn_step, &mut || unsafe {
++                        self.fn_gdn_step_q8_64.launch((32, 1, 1), (512, 1, 1), 0, &self.stream, &mut [
+                             &mut pqkv as *mut _ as *mut c_void, &mut pba as *mut _ as *mut c_void,
+                             &mut cw as *mut _ as *mut c_void, &mut dt as *mut _ as *mut c_void,
+                             &mut sa as *mut _ as *mut c_void, &mut ch as *mut _ as *mut c_void,
+-                            &mut hp as *mut _ as *mut c_void, &mut pq as *mut _ as *mut c_void,
+-                            &mut pk as *mut _ as *mut c_void, &mut pv as *mut _ as *mut c_void,
+-                            &mut pb as *mut _ as *mut c_void, &mut pg as *mut _ as *mut c_void,
+-                        ])
+-                    })?;
+-                    let (mut sn, mut sm, mut pso) = (ssm.ssm_norm.ptr, self.ssm_m_states[ssm_idx].ptr, self.d_ssm_out_4096.ptr);
+-                    let mut pz = unsafe { pqkv.add(8192 * 4) };
+-                    let (mut psqs_p, mut psds_p) = (self.d_ssm_qs.ptr, self.d_ssm_ds.ptr);
+-                    ev_step(&mut t_gdn_step, &mut || unsafe {
+-                        self.fn_gdn_update_s4.launch((32, 4, 1), (256, 1, 1), 0, &self.stream, &mut [
+-                            &mut pq as *mut _ as *mut c_void, &mut pk as *mut _ as *mut c_void,
+-                            &mut pv as *mut _ as *mut c_void, &mut pb as *mut _ as *mut c_void,
+-                            &mut pg as *mut _ as *mut c_void, &mut sm as *mut _ as *mut c_void,
+-                            &mut pso as *mut _ as *mut c_void,
+-                        ])?;
+-                        self.fn_gdn_norm_q8_s4.launch((32, 1, 1), (128, 1, 1), 0, &self.stream, &mut [
+-                            &mut pso as *mut _ as *mut c_void, &mut pz as *mut _ as *mut c_void,
+-                            &mut sn as *mut _ as *mut c_void, &mut psqs_p as *mut _ as *mut c_void,
+-                            &mut psds_p as *mut _ as *mut c_void,
++                            &mut pstate as *mut _ as *mut c_void, &mut sn as *mut _ as *mut c_void,
++                            &mut sm as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
++                            &mut psds as *mut _ as *mut c_void,
+                         ])
+                     })?;
+-                    let (mut psqs, mut psds, mut nb128) = (self.d_ssm_qs.ptr, self.d_ssm_ds.ptr, 128i32);
+-                    let pbo = self.d_block_out_2048.ptr;
++                    let (mut wqs, mut wqh, mut wdm, mut pinj, mut r2048, mut kb128) = (
++                        ssm.ssm_out.qs_ptr, ssm.ssm_out.qh_ptr, ssm.ssm_out.scale_ptr, self.d_inject.ptr, 2048i32, 128i32
++                    );
+                     ev_step(&mut t_ssm_out, &mut || unsafe {
+-                        self.fn_quant_lin.launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+-                            &mut pso as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
+-                            &mut psds as *mut _ as *mut c_void, &mut nb128 as *mut _ as *mut c_void,
+-                        ])?;
+-                        self.gemv_tb(&ssm.ssm_out, pso, psqs, psds, pbo, 2048, 4096)
++                        if ssm.ssm_out.dtype == 5 {
++                            self.fn_q5_soa_hc_lds_v2_sq.launch((2048 / 8, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                                &mut wqs as *mut _ as *mut c_void, &mut wqh as *mut _ as *mut c_void,
++                                &mut wdm as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
++                                &mut psds as *mut _ as *mut c_void, &mut pinj as *mut _ as *mut c_void,
++                                &mut pr as *mut _ as *mut c_void, &mut r2048 as *mut _ as *mut c_void,
++                                &mut kb128 as *mut _ as *mut c_void, &mut psq as *mut _ as *mut c_void,
++                            ])
++                        } else {
++                            self.fn_q4_soa_hc_lds.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                                &mut wqs as *mut _ as *mut c_void, &mut wdm as *mut _ as *mut c_void,
++                                &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
++                                &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
++                                &mut r2048 as *mut _ as *mut c_void, &mut kb128 as *mut _ as *mut c_void,
++                            ])
++                        }
+                     })?;
+                     ssm_idx += 1;
+                 }
+                 AttnBlock::Qsa(qsa) => {
+                     let (pqf, pkr, pvr) = (self.d_q_full_8192.ptr, self.d_k_raw_512.ptr, self.d_v_raw_512.ptr);
++                    let has_qkv = qsa.qkv_proj.is_some();
+                     ev_step(&mut t_qsa_qkv, &mut || unsafe {
+                         if let Some(qkv) = &qsa.qkv_proj {
+                             self.gemv_tb(qkv, pc, pqs, pds, self.d_qkv_qsa_9216.ptr, 9216, 2048)
+@@ -1177,73 +1187,140 @@ impl<'a> Qwen4Engine<'a> {
+                             self.gemv_tb(qsa.v_proj.as_ref().unwrap(), pc, pqs, pds, pvr, 512, 2048)
+                         }
+                     })?;
+-                    let (mut qnw, mut knw, mut p_pos) = (qsa.q_norm.ptr, qsa.k_norm.ptr, pos);
+-                    let (mut pqf2, mut pkr2, mut pvr2) = if qsa.qkv_proj.is_some() {
++                    let (mut qnw, mut knw) = (qsa.q_norm.ptr, qsa.k_norm.ptr);
++                    let (mut pqf2, mut pkr2, mut pvr2) = if has_qkv {
+                         unsafe { (self.d_qkv_qsa_9216.ptr, self.d_qkv_qsa_9216.ptr.add(8192 * 4), self.d_qkv_qsa_9216.ptr.add(8704 * 4)) }
+                     } else {
+                         (pqf, pkr, pvr)
+                     };
+-                    let (mut pqo, mut pgo, mut pkc, mut pvc) = (self.d_q_qsa.ptr, self.d_gate_qsa.ptr, self.qsa_k_caches[qsa_idx].ptr, self.qsa_v_caches[qsa_idx].ptr);
+-                    let (mut psel, mut pnsel) = (self.d_sel_idxs.ptr, self.d_n_sel.ptr);
+-                    let mut n_sel_host = (pos + 1).min(2048);
+-                    let mut n_split = ((n_sel_host + 127) / 128).max(1).min(32);
+-                    let (mut ppm, mut ppl, mut ppacc) = (self.d_part_m.ptr, self.d_part_l.ptr, self.d_part_acc.ptr);
+-                    let mut pqao = self.d_qsa_out_4096.ptr;
++                    let (slot_kc, slot_vc, slot_kr, slot_pqs, slot_pd) = unsafe { self.slot_qsa_ptrs(0, qsa_idx) };
++                    let (mut pqo, mut pgo, mut pkc, mut pvc) = (self.d_q_qsa.ptr, self.d_gate_qsa.ptr, slot_kc, slot_vc);
++                    let mut ppt = unsafe { self.slot_page_table_ptr(0) };
++                    let (mut pidx_k, mut iknw) = (self.d_idx_k_128.ptr, qsa.idx_k_norm.ptr);
++                    let (mut pkring, mut ppool_qs, mut ppool_d) = (slot_kr, slot_pqs, slot_pd);
++                    let (mut p_m, mut p_l, mut p_acc) = (self.d_part_m.ptr, self.d_part_l.ptr, self.d_part_acc.ptr);
++                    let (mut psqs, mut psds) = (self.d_ssm_qs.ptr, self.d_ssm_ds.ptr);
+                     ev_step(&mut t_qsa_attn, &mut || unsafe {
+-                        self.fn_qsa_rope.launch((18, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                        self.fn_qsa_rope_g.launch((18, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                             &mut pqf2 as *mut _ as *mut c_void, &mut pkr2 as *mut _ as *mut c_void, &mut pvr2 as *mut _ as *mut c_void,
+-                            &mut qnw as *mut _ as *mut c_void, &mut knw as *mut _ as *mut c_void, &mut p_pos as *mut _ as *mut c_void,
++                            &mut qnw as *mut _ as *mut c_void, &mut knw as *mut _ as *mut c_void, &mut pstate as *mut _ as *mut c_void,
+                             &mut pqo as *mut _ as *mut c_void, &mut pgo as *mut _ as *mut c_void,
+                             &mut pkc as *mut _ as *mut c_void, &mut pvc as *mut _ as *mut c_void,
++                            &mut ppt as *mut _ as *mut c_void,
+                         ])?;
+-                        self.fn_qsa_idx.launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+-                            &mut p_pos as *mut _ as *mut c_void, &mut psel as *mut _ as *mut c_void, &mut pnsel as *mut _ as *mut c_void,
+-                        ])?;
+-                        self.fn_qsa_attn_split.launch((16, n_split as u32, 1), (64, 1, 1), 0, &self.stream, &mut [
+-                            &mut pqo as *mut _ as *mut c_void,
+-                            &mut pkc as *mut _ as *mut c_void, &mut pvc as *mut _ as *mut c_void,
+-                            &mut psel as *mut _ as *mut c_void, &mut n_sel_host as *mut _ as *mut c_void,
+-                            &mut n_split as *mut _ as *mut c_void,
+-                            &mut ppm as *mut _ as *mut c_void, &mut ppl as *mut _ as *mut c_void,
+-                            &mut ppacc as *mut _ as *mut c_void,
+-                        ])?;
+-                        self.fn_qsa_attn_reduce.launch((16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+-                            &mut ppm as *mut _ as *mut c_void, &mut ppl as *mut _ as *mut c_void,
+-                            &mut ppacc as *mut _ as *mut c_void, &mut pgo as *mut _ as *mut c_void,
+-                            &mut n_split as *mut _ as *mut c_void, &mut pqao as *mut _ as *mut c_void,
+-                        ])
++                        self.gemv_tb(&qsa.idx_k_proj, pc, pqs, pds, pidx_k, 128, 2048)?;
++                        if is_dense {
++                            self.fn_qsa_idx_k_pool_only_g.launch((1, 1, 1), (128, 1, 1), 0, &self.stream, &mut [
++                                &mut pidx_k as *mut _ as *mut c_void, &mut iknw as *mut _ as *mut c_void,
++                                &mut pstate as *mut _ as *mut c_void, &mut pkring as *mut _ as *mut c_void,
++                                &mut ppool_qs as *mut _ as *mut c_void, &mut ppool_d as *mut _ as *mut c_void,
++                                &mut ppt as *mut _ as *mut c_void,
++                            ])?;
++                            self.fn_qsa_attn_dense_1step_g.launch((16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                                &mut pqo as *mut _ as *mut c_void, &mut pkc as *mut _ as *mut c_void,
++                                &mut pvc as *mut _ as *mut c_void, &mut pgo as *mut _ as *mut c_void,
++                                &mut pstate as *mut _ as *mut c_void,
++                                &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
++                                &mut ppt as *mut _ as *mut c_void,
++                            ])
++                        } else {
++                            let mut pidx_q = self.d_idx_q_512.ptr;
++                            self.gemv_tb(&qsa.idx_q_proj, pc, pqs, pds, pidx_q, 512, 2048)?;
++                            let (mut iqnw, mut piqqs, mut piqds) = (qsa.idx_q_norm.ptr, self.d_idx_q_qs.ptr, self.d_idx_q_ds.ptr);
++                            let mut pscores = self.d_idx_scores.ptr;
++                            let (mut phist, mut pcandu, mut pcandb, mut pcandcnt, mut ptlow) = (
++                                self.d_idx_hist256.ptr, self.d_idx_cand_u.ptr, self.d_idx_cand_b.ptr,
++                                self.d_idx_cand_cnt.ptr, self.d_idx_t_low.ptr
++                            );
++                            self.fn_qsa_idx_prep_g.launch((5, 1, 1), (128, 1, 1), 0, &self.stream, &mut [
++                                &mut pidx_q as *mut _ as *mut c_void, &mut pidx_k as *mut _ as *mut c_void,
++                                &mut iqnw as *mut _ as *mut c_void, &mut iknw as *mut _ as *mut c_void,
++                                &mut pstate as *mut _ as *mut c_void, &mut pkring as *mut _ as *mut c_void,
++                                &mut piqqs as *mut _ as *mut c_void, &mut piqds as *mut _ as *mut c_void,
++                                &mut ppool_qs as *mut _ as *mut c_void, &mut ppool_d as *mut _ as *mut c_void,
++                                &mut ppt as *mut _ as *mut c_void,
++                            ])?;
++                            self.fn_qsa_idx_score_g.launch((120, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                                &mut piqqs as *mut _ as *mut c_void, &mut piqds as *mut _ as *mut c_void,
++                                &mut ppool_qs as *mut _ as *mut c_void, &mut ppool_d as *mut _ as *mut c_void,
++                                &mut pstate as *mut _ as *mut c_void, &mut pscores as *mut _ as *mut c_void,
++                                &mut phist as *mut _ as *mut c_void, &mut ppt as *mut _ as *mut c_void,
++                            ])?;
++                            self.fn_qsa_idx_filter_g.launch((60, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                                &mut pscores as *mut _ as *mut c_void, &mut phist as *mut _ as *mut c_void,
++                                &mut pstate as *mut _ as *mut c_void, &mut pcandu as *mut _ as *mut c_void,
++                                &mut pcandb as *mut _ as *mut c_void, &mut pcandcnt as *mut _ as *mut c_void,
++                                &mut ptlow as *mut _ as *mut c_void,
++                            ])?;
++                            let mut psel = self.d_sel_idxs.ptr;
++                            self.fn_qsa_idx_top_g.launch((1, 1, 1), (1024, 1, 1), 0, &self.stream, &mut [
++                                &mut pscores as *mut _ as *mut c_void, &mut pcandu as *mut _ as *mut c_void,
++                                &mut pcandb as *mut _ as *mut c_void, &mut pcandcnt as *mut _ as *mut c_void,
++                                &mut phist as *mut _ as *mut c_void, &mut pstate as *mut _ as *mut c_void,
++                                &mut psel as *mut _ as *mut c_void,
++                            ])?;
++                            self.fn_qsa_attn_split_g.launch((16, 32, 1), (64, 1, 1), 0, &self.stream, &mut [
++                                &mut pqo as *mut _ as *mut c_void, &mut pkc as *mut _ as *mut c_void,
++                                &mut pvc as *mut _ as *mut c_void, &mut psel as *mut _ as *mut c_void,
++                                &mut pstate as *mut _ as *mut c_void,
++                                &mut p_m as *mut _ as *mut c_void, &mut p_l as *mut _ as *mut c_void, &mut p_acc as *mut _ as *mut c_void,
++                                &mut ppt as *mut _ as *mut c_void,
++                            ])?;
++                            self.fn_qsa_attn_reduce_q8_g.launch((16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                                &mut p_m as *mut _ as *mut c_void, &mut p_l as *mut _ as *mut c_void, &mut p_acc as *mut _ as *mut c_void,
++                                &mut pgo as *mut _ as *mut c_void, &mut pstate as *mut _ as *mut c_void,
++                                &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
++                            ])
++                        }
+                     })?;
+-                    let (mut psqs, mut psds, mut nb128) = (self.d_ssm_qs.ptr, self.d_ssm_ds.ptr, 128i32);
+-                    let pbo = self.d_block_out_2048.ptr;
++                    let (mut wqs, mut wqh, mut wdm, mut pinj, mut r2048, mut kb128) = (
++                        qsa.out_proj.qs_ptr, qsa.out_proj.qh_ptr, qsa.out_proj.scale_ptr, self.d_inject.ptr, 2048i32, 128i32
++                    );
+                     ev_step(&mut t_qsa_out, &mut || unsafe {
+-                        self.fn_quant_lin.launch((1, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+-                            &mut pqao as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
+-                            &mut psds as *mut _ as *mut c_void, &mut nb128 as *mut _ as *mut c_void,
+-                        ])?;
+-                        self.gemv_tb(&qsa.out_proj, pqao, psqs, psds, pbo, 2048, 4096)
++                        if qsa.out_proj.dtype == 5 {
++                            self.fn_q5_soa_hc_lds_v2_sq.launch((2048 / 8, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                                &mut wqs as *mut _ as *mut c_void, &mut wqh as *mut _ as *mut c_void,
++                                &mut wdm as *mut _ as *mut c_void, &mut psqs as *mut _ as *mut c_void,
++                                &mut psds as *mut _ as *mut c_void, &mut pinj as *mut _ as *mut c_void,
++                                &mut pr as *mut _ as *mut c_void, &mut r2048 as *mut _ as *mut c_void,
++                                &mut kb128 as *mut _ as *mut c_void, &mut psq as *mut _ as *mut c_void,
++                            ])
++                        } else {
++                            self.fn_q4_soa_hc_lds.launch((2048 / 16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                                &mut wqs as *mut _ as *mut c_void, &mut wdm as *mut _ as *mut c_void,
++                                &mut psqs as *mut _ as *mut c_void, &mut psds as *mut _ as *mut c_void,
++                                &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
++                                &mut r2048 as *mut _ as *mut c_void, &mut kb128 as *mut _ as *mut c_void,
++                            ])
++                        }
+                     })?;
+                     qsa_idx += 1;
+                 }
+             }
+-            let (mut pbo, mut pinj) = (self.d_block_out_2048.ptr, self.d_inject.ptr);
++            let mut pinj = self.d_inject.ptr;
+             ev_step(&mut t_hc, &mut || unsafe {
+-                self.fn_hc_combine.launch((8, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+-                    &mut pr as *mut _ as *mut c_void, &mut pbo as *mut _ as *mut c_void, &mut pinj as *mut _ as *mut c_void,
+-                ])?;
+-                self.run_hc_mix(layer.hc_ffn.norm.ptr, &layer.hc_ffn.down_inject, &layer.hc_ffn.up, true)
++                self.run_hc_mix_sq(layer.hc_ffn.norm.ptr, &layer.hc_ffn.down_inject, &layer.hc_ffn.up, true)
+             })?;
+             let (mut wgi, mut wgish, mut peids, mut pew) = (layer.ffn_gate_inp.ptr, layer.ffn_gate_inp_shexp.ptr, self.d_exp_ids.ptr, self.d_exp_w.ptr);
+-            let mut prlog = self.d_router_logits.ptr;
++            let (mut prlog, mut pwgcnt) = (self.d_router_logits.ptr, self.d_router_wg_cnt.ptr);
+             ev_step(&mut t_router, &mut || unsafe {
+-                let fn_rgemv = if layer.ffn_gate_inp_dtype == 1 { &self.fn_router_gemv_f16 } else { &self.fn_router_gemv };
+-                fn_rgemv.launch((32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+-                    &mut wgi as *mut _ as *mut c_void, &mut wgish as *mut _ as *mut c_void,
+-                    &mut pc as *mut _ as *mut c_void, &mut prlog as *mut _ as *mut c_void,
+-                ])?;
+-                self.fn_router_sel_w64.launch((1, 1, 1), (64, 1, 1), 0, &self.stream, &mut [
+-                    &mut prlog as *mut _ as *mut c_void, &mut peids as *mut _ as *mut c_void,
+-                    &mut pew as *mut _ as *mut c_void,
+-                ])
++                if layer.ffn_gate_inp_dtype == 1 {
++                    self.fn_router_fused_f16.launch((32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                        &mut wgi as *mut _ as *mut c_void, &mut wgish as *mut _ as *mut c_void,
++                        &mut pc as *mut _ as *mut c_void, &mut prlog as *mut _ as *mut c_void,
++                        &mut pwgcnt as *mut _ as *mut c_void,
++                        &mut peids as *mut _ as *mut c_void, &mut pew as *mut _ as *mut c_void,
++                    ])
++                } else {
++                    self.fn_router_gemv.launch((32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                        &mut wgi as *mut _ as *mut c_void, &mut wgish as *mut _ as *mut c_void,
++                        &mut pc as *mut _ as *mut c_void, &mut prlog as *mut _ as *mut c_void,
++                    ])?;
++                    self.fn_router_sel_w64.launch((1, 1, 1), (64, 1, 1), 0, &self.stream, &mut [
++                        &mut prlog as *mut _ as *mut c_void, &mut peids as *mut _ as *mut c_void,
++                        &mut pew as *mut _ as *mut c_void,
++                    ])
++                }
+             })?;
+             let (mut pmid_qs, mut pmid_ds) = (self.d_moe_mid_qs.ptr, self.d_moe_mid_ds.ptr);
+             let (mut wg_qs, mut wg_qh, mut wg_dm) = (layer.ffn_gate_exps.qs_ptr, layer.ffn_gate_exps.qh_ptr, layer.ffn_gate_exps.scale_ptr);
+@@ -1278,12 +1355,13 @@ impl<'a> Qwen4Engine<'a> {
+             })?;
+             ev_step(&mut t_moe_down, &mut || unsafe {
+                 if layer.ffn_down_shexp.dtype == 5 {
+-                    self.fn_moe_down_hc_q5.launch((128, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                    self.fn_moe_down_hc_q5_64_sq.launch((128, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                         &mut wd_qs as *mut _ as *mut c_void, &mut wd_qh as *mut _ as *mut c_void, &mut wd_dm as *mut _ as *mut c_void,
+                         &mut wdsh_qs as *mut _ as *mut c_void, &mut wdsh_qh as *mut _ as *mut c_void, &mut wdsh_d as *mut _ as *mut c_void,
+                         &mut pmid_qs as *mut _ as *mut c_void, &mut pmid_ds as *mut _ as *mut c_void,
+                         &mut peids as *mut _ as *mut c_void, &mut pew as *mut _ as *mut c_void,
+                         &mut pinj as *mut _ as *mut c_void, &mut pr as *mut _ as *mut c_void,
++                        &mut psq as *mut _ as *mut c_void,
+                     ])
+                 } else {
+                     let fn_dn = if layer.ffn_down_shexp.dtype == 4 { &self.fn_moe_down_hc_q4 } else { &self.fn_moe_down_hc };
+@@ -1299,7 +1377,7 @@ impl<'a> Qwen4Engine<'a> {
+         }
+         let mut t_head = 0.0f64;
+         ev_step(&mut t_head, &mut || unsafe {
+-            self.run_hc_mix(self.out_hc_norm.ptr, &self.out_hc_down, &self.out_hc_up, false)?;
++            self.run_hc_mix_sq(self.out_hc_norm.ptr, &self.out_hc_down, &self.out_hc_up, false)?;
+             let (pc, pqs, pds, plog) = (self.d_cur_f32.ptr, self.d_q8_qs.ptr, self.d_q8_ds.ptr, self.d_logits.ptr);
+             self.gemv_tb(&self.out_weight, pc, pqs, pds, plog, 248320, 2048)
+         })?;
+@@ -1844,12 +1922,6 @@ impl<'a> Qwen4Engine<'a> {
+             (es.prev1, es.prev2, es.rope_pos)
+         };
+ 
+-        {
+-            let ple_slice = self.h_ple_pinned.as_slice_mut::<f32>(2048);
+-            self.ple.lookup_f32(token, prev1, prev2, ple_slice);
+-            self.d_ple_emb_2048.copy_from_host(ple_slice, &self.stream)?;
+-        }
+-
+         let blk0_tyx = if slot_id == 0 {
+             self.prev2 = self.prev1;
+             self.prev1 = Some(token);
+@@ -1882,11 +1954,34 @@ impl<'a> Qwen4Engine<'a> {
+             self.d_step_state.copy_from_host(st_slice, &self.stream)?;
+         }
+ 
++        // T13 (T08.1 overlap): lancia Layer 0 su GPU asincronamente mentre CPU esegue PLE lookup + H2D!
++        if slot_id == 0 {
++            if self.graph_layer0.is_none() {
++                self.stream.synchronize()?;
++                let exec0 = GraphExec::capture(&self.stream, || unsafe { self.encode_forward_graph_slot_range(0, is_dense, 0, 1) })?;
++                self.graph_layer0 = Some(exec0);
++            }
++            self.graph_layer0.as_ref().unwrap().launch(&self.stream)?;
++        } else {
++            if self.extra_slots[slot_id - 1].graph_layer0.is_none() {
++                self.stream.synchronize()?;
++                let exec0 = GraphExec::capture(&self.stream, || unsafe { self.encode_forward_graph_slot_range(slot_id, is_dense, 0, 1) })?;
++                self.extra_slots[slot_id - 1].graph_layer0 = Some(exec0);
++            }
++            self.extra_slots[slot_id - 1].graph_layer0.as_ref().unwrap().launch(&self.stream)?;
++        }
++
++        {
++            let ple_slice = self.h_ple_pinned.as_slice_mut::<f32>(2048);
++            self.ple.lookup_f32(token, prev1, prev2, ple_slice);
++            self.d_ple_emb_2048.copy_from_host(ple_slice, &self.stream)?;
++        }
++
+         if slot_id == 0 {
+             let need_cap = if is_dense { self.graph_exec_dense.is_none() } else { self.graph_exec.is_none() };
+             if need_cap {
+                 self.stream.synchronize()?;
+-                let exec = GraphExec::capture(&self.stream, || unsafe { self.encode_forward_graph_slot(0, is_dense) })?;
++                let exec = GraphExec::capture(&self.stream, || unsafe { self.encode_forward_graph_slot_range(0, is_dense, 1, self.layers.len()) })?;
+                 if is_dense { self.graph_exec_dense = Some(exec); } else { self.graph_exec = Some(exec); }
+             }
+             let g = if is_dense { self.graph_exec_dense.as_ref() } else { self.graph_exec.as_ref() };
+@@ -1899,7 +1994,7 @@ impl<'a> Qwen4Engine<'a> {
+             };
+             if need_cap {
+                 self.stream.synchronize()?;
+-                let exec = GraphExec::capture(&self.stream, || unsafe { self.encode_forward_graph_slot(slot_id, is_dense) })?;
++                let exec = GraphExec::capture(&self.stream, || unsafe { self.encode_forward_graph_slot_range(slot_id, is_dense, 1, self.layers.len()) })?;
+                 if is_dense {
+                     self.extra_slots[slot_id - 1].graph_exec_dense = Some(exec);
+                 } else {
+diff --git a/crates/qwen4-format/src/ple.rs b/crates/qwen4-format/src/ple.rs
+index d35eb18..84960a4 100644
+--- a/crates/qwen4-format/src/ple.rs
++++ b/crates/qwen4-format/src/ple.rs
+@@ -7,7 +7,7 @@ extern "C" {
+     fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+ }
+ 
+-const HOT_CACHE_SLOTS: usize = 16384; // 16384 * 2048 * 4B = 128 MiB direct-mapped N-gram cache
++const HOT_CACHE_SLOTS: usize = 512; // 512 * 2048 * 4B = 4 MiB L3-resident N-gram cache (pre-faulted)
+ 
+ struct PleHotCache {
+     keys: Vec<u64>,
+@@ -17,9 +17,13 @@ struct PleHotCache {
+ 
+ impl PleHotCache {
+     fn new(stride: usize) -> Self {
++        let mut vals = vec![0.0f32; HOT_CACHE_SLOTS * stride];
++        for i in (0..vals.len()).step_by(1024) {
++            vals[i] = 0.0;
++        }
+         Self {
+             keys: vec![u64::MAX; HOT_CACHE_SLOTS],
+-            vals: vec![0.0f32; HOT_CACHE_SLOTS * stride],
++            vals,
+             stride,
+         }
+     }
+@@ -77,16 +81,6 @@ impl<'a> PleEngine<'a> {
+             .expect("Missing ple.head_vocab_sizes");
+ 
+         let n_heads = head_offsets.len();
+-        #[cfg(target_os = "linux")]
+-        unsafe {
+-            const MADV_HUGEPAGE: i32 = 14;
+-            let base = table_bytes.as_ptr() as usize;
+-            let aligned = (base + 4095) & !4095usize;
+-            let end = (base + table_bytes.len()) & !4095usize;
+-            if end > aligned {
+-                madvise(aligned as *mut core::ffi::c_void, end - aligned, MADV_HUGEPAGE);
+-            }
+-        }
+ 
+         Self {
+             table_bytes,
+@@ -195,11 +189,12 @@ impl<'a> PleEngine<'a> {
+             let src = &self.table_bytes[off..off + self.row_bytes];
+             dequantize_row(src, self.ggml_type, &mut out[h * self.head_dim..(h + 1) * self.head_dim]);
+         }
+-        let mut hc = self.hot_cache.lock().unwrap();
+-        hc.keys[slot] = tag;
+-        let stride = hc.stride;
+-        let off = slot * stride;
+-        hc.vals[off..off + stride].copy_from_slice(out);
++        if let Ok(mut hc) = self.hot_cache.try_lock() {
++            hc.keys[slot] = tag;
++            let stride = hc.stride;
++            let off = slot * stride;
++            hc.vals[off..off + stride].copy_from_slice(out);
++        }
+     }
+ 
+     /// PATCH P6.1: Batch PLE lookup per B slot: emette tutti i B*n_heads madvise(MADV_WILLNEED)

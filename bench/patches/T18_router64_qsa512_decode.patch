@@ -1,0 +1,321 @@
+diff --git a/crates/mi50-hal/kernels/moe_hc.hip b/crates/mi50-hal/kernels/moe_hc.hip
+index aac8137..7e67335 100644
+--- a/crates/mi50-hal/kernels/moe_hc.hip
++++ b/crates/mi50-hal/kernels/moe_hc.hip
+@@ -2982,6 +2982,136 @@ void moe_router_gemv_top8_fused_f16(
+ }
+ 
+ // ============================================================================
++
++// T18-A: Fused Router FP16 GEMV + Top-8 su 64 WG (256 wave = 1 expert/wave su 60 CU) + _nxt prefetch
++extern "C" __global__ __launch_bounds__(256, 4)
++void moe_router_gemv_top8_fused_f16_g64(
++    const half*  __restrict__ w_gate_inp,
++    const half*  __restrict__ w_gate_inp_sh,
++    const float* __restrict__ cur_f32,
++    float*       __restrict__ out_logits,
++    int*         __restrict__ wg_done_cnt,
++    int*         __restrict__ out_exp_ids,
++    float*       __restrict__ out_exp_weights
++) {
++    __shared__ float s_x[2048];
++    __shared__ bool  s_is_last;
++    int tid = threadIdx.x;
++    int wave_id = tid >> 6;
++    int lane = tid & 63;
++
++    ((float4*)s_x)[tid]       = ((const float4*)cur_f32)[tid];
++    ((float4*)s_x)[tid + 256] = ((const float4*)cur_f32)[tid + 256];
++    if (tid == 0) s_is_last = false;
++    __syncthreads();
++
++    const float4* sx = (const float4*)s_x;
++    int expert = (blockIdx.x << 2) + wave_id;
++    {
++        const uint4* wr = (const uint4*)(w_gate_inp + (size_t)expert * 2048);
++        uint4 w_nxt = wr[lane];
++        float acc = 0.0f;
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            uint4 wv = w_nxt;
++            int b = lane + (j << 6);
++            if (j + 1 < 4) w_nxt = wr[lane + ((j + 1) << 6)];
++            const half2* h = (const half2*)&wv;
++            float2 f0 = __half22float2(h[0]);
++            float2 f1 = __half22float2(h[1]);
++            float2 f2 = __half22float2(h[2]);
++            float2 f3 = __half22float2(h[3]);
++            float4 x0 = sx[b * 2];
++            float4 x1 = sx[b * 2 + 1];
++            acc += f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w
++                 + f2.x * x1.x + f2.y * x1.y + f3.x * x1.z + f3.y * x1.w;
++        }
++        float sum = wave64_sum_dpp(acc);
++        if (lane == 0) out_logits[expert] = sum;
++    }
++
++    if (blockIdx.x == 0 && wave_id == 0) {
++        const uint4* wr = (const uint4*)w_gate_inp_sh;
++        uint4 w_nxt = wr[lane];
++        float acc = 0.0f;
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            uint4 wv = w_nxt;
++            int b = lane + (j << 6);
++            if (j + 1 < 4) w_nxt = wr[lane + ((j + 1) << 6)];
++            const half2* h = (const half2*)&wv;
++            float2 f0 = __half22float2(h[0]);
++            float2 f1 = __half22float2(h[1]);
++            float2 f2 = __half22float2(h[2]);
++            float2 f3 = __half22float2(h[3]);
++            float4 x0 = sx[b * 2];
++            float4 x1 = sx[b * 2 + 1];
++            acc += f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w
++                 + f2.x * x1.x + f2.y * x1.y + f3.x * x1.z + f3.y * x1.w;
++        }
++        float sum = wave64_sum_dpp(acc);
++        if (lane == 0) out_logits[256] = sum;
++    }
++
++    __syncthreads();
++    if (tid == 0) {
++        __threadfence();
++        unsigned int prev = atomicAdd((unsigned int*)wg_done_cnt, 1u);
++        if (prev == 63u) {
++            *wg_done_cnt = 0;
++            s_is_last = true;
++        }
++    }
++    __syncthreads();
++    if (!s_is_last || wave_id != 0) return;
++
++    float v0 = out_logits[lane];
++    float v1 = out_logits[64 + lane];
++    float v2 = out_logits[128 + lane];
++    float v3 = out_logits[192 + lane];
++    float sh_logit = (lane == 0) ? out_logits[256] : 0.0f;
++
++    float lmax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
++    float gmax = wave64_max_dpp(lmax);
++
++    float e0 = __expf(v0 - gmax);
++    float e1 = __expf(v1 - gmax);
++    float e2 = __expf(v2 - gmax);
++    float e3 = __expf(v3 - gmax);
++    float gsum = wave64_sum_dpp(e0 + e1 + e2 + e3);
++    float inv_sum = 1.0f / gsum;
++
++    float p[4] = { e0 * inv_sum, e1 * inv_sum, e2 * inv_sum, e3 * inv_sum };
++    float top_sum = 0.0f;
++
++    #pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        float bval = fmaxf(fmaxf(p[0], p[1]), fmaxf(p[2], p[3]));
++        float g_bv = wave64_max_dpp(bval);
++        int cand = (p[0] == g_bv) ? lane
++                 : (p[1] == g_bv) ? (64 + lane)
++                 : (p[2] == g_bv) ? (128 + lane)
++                 : (p[3] == g_bv) ? (192 + lane) : 999999;
++        #pragma unroll
++        for (int off = 32; off >= 1; off >>= 1) {
++            int o = __shfl_xor(cand, off, 64);
++            if (o < cand) cand = o;
++        }
++        if ((cand & 63) == lane) p[cand >> 6] = -1.0f;
++        if (lane == 0) {
++            out_exp_ids[k] = cand;
++            out_exp_weights[k] = g_bv;
++        }
++        top_sum += g_bv;
++    }
++
++    if (lane == 0) {
++        out_exp_weights[8] = fast_sigmoid(sh_logit);
++        float inv_top = 1.0f / top_sum;
++        for (int k = 0; k < 8; ++k) out_exp_weights[k] *= inv_top;
++    }
++}
++
+ // PATCH P2-tail: Eliminazione wave tail su HyperConnections (81 volte/token)
+ // 1) q5_soa_gemv_k256_5row: grid(52, 1, 1), block(320) -> 1 wave su 52 CU (niente 2a wave a 5 CU!)
+ // 2) hc_fused_silu_up_mix_q5_32: grid(32, 1, 1), block(256) -> 1 wave (niente 2a wave a 4 CU!)
+diff --git a/crates/mi50-hal/kernels/seq_hybrid.hip b/crates/mi50-hal/kernels/seq_hybrid.hip
+index 415a529..f7be735 100644
+--- a/crates/mi50-hal/kernels/seq_hybrid.hip
++++ b/crates/mi50-hal/kernels/seq_hybrid.hip
+@@ -1941,6 +1941,117 @@ void gdn_conv_and_state_step_q8_g(
+     }
+ }
+ 
++
++// T18-B: QSA Dense 1-Step split-8 (grid(16), block(512) = 128 wave/60 CU) + page-cached KV _nxt prefetch
++extern "C" __global__ __launch_bounds__(512, 2)
++void qsa_flash_decode_dense_1step_g_512(
++    const float* __restrict__ q_all,
++    const half*  __restrict__ k_cache,
++    const half*  __restrict__ v_cache,
++    const float* __restrict__ gate_all,
++    const int*   __restrict__ state,
++    int*         __restrict__ out_qs,
++    half2*       __restrict__ out_ds,
++    const int*   __restrict__ page_table
++) {
++    __shared__ float s_m[8];
++    __shared__ float s_l[8];
++    __shared__ float s_a[8][256]; // 8 KB
++
++    int h = blockIdx.x;
++    int kv = h >> 3;
++    int tid = threadIdx.x;
++    int wave_id = tid >> 6; // 0..7
++    int lane = tid & 63;
++    int d0 = lane << 2;
++
++    int n_sel = state[3];
++    int chunk = (n_sel + 7) >> 3;
++    int start = wave_id * chunk;
++    int end = start + chunk;
++    if (end > n_sel) end = n_sel;
++
++    const float* qh = q_all + h * 256 + d0;
++    float q0 = qh[0], q1 = qh[1], q2 = qh[2], q3 = qh[3];
++
++    float m_max = -1e30f, l_sum = 0.0f;
++    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++    const float kq_scale = 0.0625f;
++
++    int i = start;
++    while (i < end) {
++        int pg_end = ((i >> 8) + 1) << 8;
++        if (pg_end > end) pg_end = end;
++        int phys_base = page_table[i >> 8] << 8;
++        int p0 = phys_base + (i & 255);
++        uint2 ku_nxt = *(const uint2*)(k_cache + ((size_t)p0 * 2 + kv) * 256 + d0);
++        uint2 vu_nxt = *(const uint2*)(v_cache + ((size_t)p0 * 2 + kv) * 256 + d0);
++
++        #pragma unroll 1
++        for (int cur = i; cur < pg_end; ++cur) {
++            uint2 ku = ku_nxt;
++            uint2 vu = vu_nxt;
++            if (cur + 1 < pg_end) {
++                int pn = phys_base + ((cur + 1) & 255);
++                ku_nxt = *(const uint2*)(k_cache + ((size_t)pn * 2 + kv) * 256 + d0);
++                vu_nxt = *(const uint2*)(v_cache + ((size_t)pn * 2 + kv) * 256 + d0);
++            }
++            const half* kp = (const half*)&ku;
++            const half* vp = (const half*)&vu;
++            float2 kf01 = __half22float2(*(const half2*)kp);
++            float2 kf23 = __half22float2(*(const half2*)(kp + 2));
++            float qk = q0 * kf01.x + q1 * kf01.y + q2 * kf23.x + q3 * kf23.y;
++            float score = wave64_sum_dpp_seq(qk) * kq_scale;
++            float m_new = fmaxf(m_max, score);
++            float alpha = __expf(m_max - m_new);
++            float p = __expf(score - m_new);
++            float2 vf01 = __half22float2(*(const half2*)vp);
++            float2 vf23 = __half22float2(*(const half2*)(vp + 2));
++            l_sum = l_sum * alpha + p;
++            a0 = a0 * alpha + p * vf01.x;
++            a1 = a1 * alpha + p * vf01.y;
++            a2 = a2 * alpha + p * vf23.x;
++            a3 = a3 * alpha + p * vf23.y;
++            m_max = m_new;
++        }
++        i = pg_end;
++    }
++
++    if (lane == 0) {
++        s_m[wave_id] = m_max;
++        s_l[wave_id] = l_sum;
++    }
++    s_a[wave_id][d0 + 0] = a0;
++    s_a[wave_id][d0 + 1] = a1;
++    s_a[wave_id][d0 + 2] = a2;
++    s_a[wave_id][d0 + 3] = a3;
++    __syncthreads();
++
++    if (tid < 256) {
++        float m_all = fmaxf(
++            fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3])),
++            fmaxf(fmaxf(s_m[4], s_m[5]), fmaxf(s_m[6], s_m[7]))
++        );
++        float w0 = (s_l[0] > 0.0f) ? __expf(s_m[0] - m_all) : 0.0f;
++        float w1 = (s_l[1] > 0.0f) ? __expf(s_m[1] - m_all) : 0.0f;
++        float w2 = (s_l[2] > 0.0f) ? __expf(s_m[2] - m_all) : 0.0f;
++        float w3 = (s_l[3] > 0.0f) ? __expf(s_m[3] - m_all) : 0.0f;
++        float w4 = (s_l[4] > 0.0f) ? __expf(s_m[4] - m_all) : 0.0f;
++        float w5 = (s_l[5] > 0.0f) ? __expf(s_m[5] - m_all) : 0.0f;
++        float w6 = (s_l[6] > 0.0f) ? __expf(s_m[6] - m_all) : 0.0f;
++        float w7 = (s_l[7] > 0.0f) ? __expf(s_m[7] - m_all) : 0.0f;
++        float l_tot = s_l[0]*w0 + s_l[1]*w1 + s_l[2]*w2 + s_l[3]*w3 + s_l[4]*w4 + s_l[5]*w5 + s_l[6]*w6 + s_l[7]*w7;
++        float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
++        float o = (
++            s_a[0][tid]*w0 + s_a[1][tid]*w1 + s_a[2][tid]*w2 + s_a[3][tid]*w3 +
++            s_a[4][tid]*w4 + s_a[5][tid]*w5 + s_a[6][tid]*w6 + s_a[7][tid]*w7
++        ) * inv_l;
++        float out_v = o * fast_sigmoid(gate_all[h * 256 + tid]);
++        int gb = h * 8 + (tid >> 5);
++        quantize_q8_32lanes_seq(out_v, tid & 31, out_qs + gb * 8, out_ds + gb);
++    }
++}
++
+ // QSA Dense 1-Step (< 2048): fonde Flash-Decode + Reduce + Gate + Quantize Q8 in 1 solo kernel!
+ // Grid (16, 1, 1), block (256, 1, 1): 4 wave/WG (split-4 in LDS), elimina 10 lanci reduce_q8 e traffico part_acc.
+ extern "C" __global__ __launch_bounds__(256, 4)
+diff --git a/crates/qwen4-core/src/engine.rs b/crates/qwen4-core/src/engine.rs
+index 95de47f..d639252 100644
+--- a/crates/qwen4-core/src/engine.rs
++++ b/crates/qwen4-core/src/engine.rs
+@@ -350,7 +350,7 @@ impl<'a> Qwen4Engine<'a> {
+         let fn_q4_k64_lds = mod_moe.get_function("q4_soa_gemv_sdot4_k64_lds")?;
+         let fn_router_gemv_f16 = mod_moe.get_function("moe_router_gemv_f16")?;
+         let fn_router_sel_w64 = mod_moe.get_function("moe_router_top8_select_w64")?;
+-        let fn_router_fused_f16 = mod_moe.get_function("moe_router_gemv_top8_fused_f16")?;
++        let fn_router_fused_f16 = mod_moe.get_function("moe_router_gemv_top8_fused_f16_g64")?;
+         let fn_q4_5row = mod_moe.get_function("q4_soa_gemv_5row")?;
+         let fn_hc_silu_up_mix_q4 = mod_moe.get_function("hc_fused_silu_up_mix_q4")?;
+         let fn_moe_gu_q4_all = mod_moe.get_function("moe_gate_up_swiglu_q4_all")?;
+@@ -409,7 +409,7 @@ impl<'a> Qwen4Engine<'a> {
+         let fn_qsa_idx_top_g = mod_seq.get_function("qsa_indexer_select_top2048_g")?;
+         let fn_qsa_idx_k_pool_only_g = mod_seq.get_function("qsa_idx_k_pool_only_g")?;
+         let fn_qsa_attn_dense_split_g = mod_seq.get_function("qsa_flash_decode_dense_split_g")?;
+-        let fn_qsa_attn_dense_1step_g = mod_seq.get_function("qsa_flash_decode_dense_1step_g")?;
++        let fn_qsa_attn_dense_1step_g = mod_seq.get_function("qsa_flash_decode_dense_1step_g_512")?;
+         std::mem::forget(mod_seq);
+ 
+         let fn_mb_embed_init = mod_mb.get_function("embed_init_from_tok_q8_mb_p256")?;
+@@ -1216,7 +1216,7 @@ impl<'a> Qwen4Engine<'a> {
+                                 &mut ppool_qs as *mut _ as *mut c_void, &mut ppool_d as *mut _ as *mut c_void,
+                                 &mut ppt as *mut _ as *mut c_void,
+                             ])?;
+-                            self.fn_qsa_attn_dense_1step_g.launch((16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                            self.fn_qsa_attn_dense_1step_g.launch((16, 1, 1), (512, 1, 1), 0, &self.stream, &mut [
+                                 &mut pqo as *mut _ as *mut c_void, &mut pkc as *mut _ as *mut c_void,
+                                 &mut pvc as *mut _ as *mut c_void, &mut pgo as *mut _ as *mut c_void,
+                                 &mut pstate as *mut _ as *mut c_void,
+@@ -1305,7 +1305,7 @@ impl<'a> Qwen4Engine<'a> {
+             let (mut prlog, mut pwgcnt) = (self.d_router_logits.ptr, self.d_router_wg_cnt.ptr);
+             ev_step(&mut t_router, &mut || unsafe {
+                 if layer.ffn_gate_inp_dtype == 1 {
+-                    self.fn_router_fused_f16.launch((32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                    self.fn_router_fused_f16.launch((64, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                         &mut wgi as *mut _ as *mut c_void, &mut wgish as *mut _ as *mut c_void,
+                         &mut pc as *mut _ as *mut c_void, &mut prlog as *mut _ as *mut c_void,
+                         &mut pwgcnt as *mut _ as *mut c_void,
+@@ -1674,7 +1674,7 @@ impl<'a> Qwen4Engine<'a> {
+                             &mut ppt as *mut _ as *mut c_void,
+                         ])?;
+                         // PATCH T07A: 1 solo kernel dense_1step_g (split-4 in LDS + gate + Q8) elimina reduce_q8_g (-10 kernel/tok)
+-                        self.fn_qsa_attn_dense_1step_g.launch((16, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                        self.fn_qsa_attn_dense_1step_g.launch((16, 1, 1), (512, 1, 1), 0, &self.stream, &mut [
+                             &mut pqo as *mut _ as *mut c_void, &mut pkc as *mut _ as *mut c_void,
+                             &mut pvc as *mut _ as *mut c_void, &mut pgo as *mut _ as *mut c_void,
+                             &mut pstate as *mut _ as *mut c_void,
+@@ -1763,7 +1763,7 @@ impl<'a> Qwen4Engine<'a> {
+             let (mut prlog, mut pwgcnt) = (self.d_router_logits.ptr, self.d_router_wg_cnt.ptr);
+             if layer.ffn_gate_inp_dtype == 1 {
+                 // PATCH P4: Fused Router FP16 GEMV + Top-8 Softmax (-40 lanci kernel/tok)
+-                self.fn_router_fused_f16.launch((32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
++                self.fn_router_fused_f16.launch((64, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                     &mut wgi as *mut _ as *mut c_void, &mut wgish as *mut _ as *mut c_void,
+                     &mut pc as *mut _ as *mut c_void, &mut prlog as *mut _ as *mut c_void,
+                     &mut pwgcnt as *mut _ as *mut c_void,

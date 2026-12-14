@@ -1,0 +1,125 @@
+diff --git a/crates/mi50-hal/kernels/moe_hc.hip b/crates/mi50-hal/kernels/moe_hc.hip
+index c118029..aac8137 100644
+--- a/crates/mi50-hal/kernels/moe_hc.hip
++++ b/crates/mi50-hal/kernels/moe_hc.hip
+@@ -3467,3 +3467,107 @@ void moe_down_sdot4_hc_q5_sq(
+         if (r == 0) atomicAdd(out_sumsq + c, sq);
+     }
+ }
++
++
++// T17: MoE Down Q5 con staging LDS di mid_qs/mid_ds/exp_ids/exp_w + software prefetching k+1 (0 spill)
++extern "C" __global__ __launch_bounds__(256, 4)
++void moe_down_sdot4_hc_q5_p256_v2(
++    const uint4*        __restrict__ wd_qs, const unsigned int* __restrict__ wd_qh, const half2* __restrict__ wd_dm,
++    const uint4*        __restrict__ wdsh_qs, const unsigned int* __restrict__ wdsh_qh, const half2* __restrict__ wdsh_dm,
++    const int*          __restrict__ mid_qs,
++    const half2*        __restrict__ mid_ds,
++    const int*          __restrict__ exp_ids,
++    const float*        __restrict__ exp_weights,
++    const float*        __restrict__ inject,
++    float*              __restrict__ res_hc,
++    float*              __restrict__ out_part256
++) {
++    __shared__ int   s_mid_qs[144 * 8]; // 4608 B
++    __shared__ half2 s_mid_ds[144];     //  576 B
++    __shared__ int   s_eids[8];
++    __shared__ float s_ew[9];
++    __shared__ float s_out[16];
++    __shared__ float s_inj[4];
++
++    int tid = threadIdx.x;
++    int wave_id = tid >> 6;
++    int lane_id = tid & 63;
++    int sub_row = lane_id >> 4;
++    int b       = lane_id & 15;
++    int base_row = blockIdx.x << 4;
++    int row     = base_row + (wave_id << 2) + sub_row;
++
++    if (tid < 144) {
++        s_mid_ds[tid] = mid_ds[tid];
++        const int4* src4 = (const int4*)(mid_qs + (tid << 3));
++        int4* dst4 = (int4*)(s_mid_qs + (tid << 3));
++        dst4[0] = src4[0];
++        dst4[1] = src4[1];
++    }
++    if (tid < 8)  s_eids[tid] = exp_ids[tid];
++    if (tid < 9)  s_ew[tid] = exp_weights[tid];
++    if (tid < 4)  s_inj[tid] = 2.0f * fast_sigmoid(inject[tid]);
++    __syncthreads();
++
++    int eid_nxt = s_eids[0];
++    size_t off_nxt = ((size_t)eid_nxt * 2048 + row) * 16 + b;
++    uint4 wq_nxt = wd_qs[off_nxt];
++    unsigned int qh_nxt = wd_qh[off_nxt];
++    half2 dm_nxt = wd_dm[off_nxt];
++
++    float total_acc = 0.0f;
++    #pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        uint4 wq = wq_nxt;
++        unsigned int qh = qh_nxt;
++        float2 df = __half22float2(dm_nxt);
++
++        size_t off_n = (k < 7)
++            ? (((size_t)s_eids[k + 1] * 2048 + row) * 16 + b)
++            : ((size_t)row * 16 + b);
++        if (k < 7) {
++            wq_nxt = wd_qs[off_n];
++            qh_nxt = wd_qh[off_n];
++            dm_nxt = wd_dm[off_n];
++        } else {
++            wq_nxt = wdsh_qs[off_n];
++            qh_nxt = wdsh_qh[off_n];
++            dm_nxt = wdsh_dm[off_n];
++        }
++
++        int mb = (k << 4) + b;
++        float2 xf = __half22float2(s_mid_ds[mb]);
++        const int* mp = s_mid_qs + (mb << 3);
++        int dot = q5_sdot4_regs(wq, qh, mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
++        total_acc += s_ew[k] * (df.x * xf.x * (float)dot + df.y * xf.y);
++    }
++    {
++        float2 df = __half22float2(dm_nxt);
++        int mb = 8 * 16 + b;
++        float2 xf = __half22float2(s_mid_ds[mb]);
++        const int* mp = s_mid_qs + (mb << 3);
++        int dot = q5_sdot4_regs(wq_nxt, qh_nxt, mp[0], mp[1], mp[2], mp[3], mp[4], mp[5], mp[6], mp[7]);
++        total_acc += s_ew[8] * (df.x * xf.x * (float)dot + df.y * xf.y);
++    }
++
++    float row_sum = row16_sum_dpp(total_acc);
++    if (b == 15) s_out[(wave_id << 2) + sub_row] = row_sum;
++    __syncthreads();
++
++    if (tid < 64) {
++        int c = tid >> 4;
++        int r = tid & 15;
++        int idx = c * 2048 + base_row + r;
++        float nv = res_hc[idx] + s_out[r] * s_inj[c];
++        res_hc[idx] = nv;
++        float sq = nv * nv;
++        sq += __shfl_xor(sq, 8, 64);
++        sq += __shfl_xor(sq, 4, 64);
++        sq += __shfl_xor(sq, 2, 64);
++        sq += __shfl_xor(sq, 1, 64);
++        if (r == 0) {
++            out_part256[(c << 8) + blockIdx.x] = sq;
++            out_part256[(c << 8) + 128 + blockIdx.x] = 0.0f;
++        }
++    }
++}
+diff --git a/crates/qwen4-core/src/engine.rs b/crates/qwen4-core/src/engine.rs
+index 06dcb9b..95de47f 100644
+--- a/crates/qwen4-core/src/engine.rs
++++ b/crates/qwen4-core/src/engine.rs
+@@ -372,7 +372,7 @@ impl<'a> Qwen4Engine<'a> {
+         let fn_hc_silu_up_mix_q5_32 = mod_moe.get_function("hc_fused_silu_up_mix_q5_32")?;
+         let fn_q5_soa_hc_lds_v2 = mod_moe.get_function("q5_soa_gemv_sdot4_hc_lds_v2")?;
+         let fn_q5_soa_hc_lds_v2_sq = mod_moe.get_function("q5_soa_gemv_sdot4_hc_lds_v2_p256")?;
+-        let fn_moe_down_hc_q5_64_sq = mod_moe.get_function("moe_down_sdot4_hc_q5_p256")?;
++        let fn_moe_down_hc_q5_64_sq = mod_moe.get_function("moe_down_sdot4_hc_q5_p256_v2")?;
+         let fn_moe_gu_q5_all_v2 = mod_moe.get_function("moe_gate_up_swiglu_q5_all_v2")?;
+         let fn_moe_down_hc_q5_v2 = mod_moe.get_function("moe_down_sdot4_hc_q5_v2")?;
+         let fn_apply_penalties = mod_moe.get_function("apply_logits_penalties")?;
