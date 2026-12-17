@@ -17,7 +17,7 @@ All numbers below are measured directly on MI50 silicon (`gfx906`, `VmSwap = 0 k
 | `u1-final` (HIP kernel fixes + clock lock) | `70.85 tok/s` | — | `73.04 tok/s` | `sdot4` Q4SoA + clock stabilization |
 | `u3-hipgraph` (HIP Graph Capture) | `77.13 tok/s` | — | `79.00 tok/s` | ~680 kernels/token in single `hipGraphExec_t` |
 | `x2-madvise` / `check-s2` | `89.12` $\rightarrow$ `110.96 tok/s` | — | `84` $\rightarrow$ `113 tok/s` | `PLE Layer 1` + `Advice::Random` + FP16 SSM state (`30 MiB`) |
-| **`v4` Q4 (`batch = 1` + Tiled Prefill + 200K)** | **`132.2 – 134.0 tok/s`** (`ctx <= 4K`)<br>**`112.76 tok/s` @ `200,000` ctx** | — | **`1,001.0 tok/s`** (`4096 tok`) | `qwen4-obliterated-v4.mi50q`, `24.54 GiB` VRAM @ 200K, `NIAH 32K PASS` |
+| **`v4` Q4 (`batch = 1` + Tiled Prefill + 200K)** | **`132.2 – 134.0 tok/s`** (`ctx <= 4K`)<br>**`112.76 tok/s` @ `200,000` ctx** | — | **`1,001.0 tok/s`** (`4096 tok`) | `qwen4-v4.mi50q`, `24.54 GiB` VRAM @ 200K, `NIAH 32K PASS` |
 | **`T07E` Q5SoA Multi-Agente** | `121.76 tok/s` (`:8085`)<br>`119.07 tok/s` (`--profile`) | `195.30 agg` (`--multi-slot`)<br>`142.80 agg` (`np3`) | `1,004.1 tok/s` (`4K`) | Superseded by `T08–T11` |
 | **`T11` Paged KV 256K CoW + Prefill GQA-8 + `HC60` (Production `:8085`)** | **`120.28 tok/s`** HTTP SSE `:8085` (`TTFT=118.0 ms`)<br>**`122.25 tok/s`** (`T09` `B=1` record) / **`121.40 tok/s`** (`T11+T08+T09` suite, GPU SUM `9.875 ms`)<br>**`106–109 tok/s` @ `200,000` ctx** (`T08`) | **`206.82 agg tok/s`** (`--multi-slot-test`, `<2048`, `0/130` slot 0)<br>**`199.01 agg tok/s`** (`>=2048` sparse, `0/32` all 4 slots)<br>**`184.85 agg tok/s`** via HTTP `:8085` (`4` SSE, `TTFT=577.0 ms`)<br>**`156.82 agg tok/s`** su `run_q5_suite.py --parallel 4` (`TTFT=0.349 s`) | **`1,351.4 tok/s`** (`4K`, `T10` record)<br>**`1,345.5–1,350.2 tok/s`** (`4K`, `T11`, `next=4368`)<br>**`1,043.6 tok/s`** (`150 tok`, `match=true`) | `qwen4-embedl-q5.mi50q` + `mmproj-BF16.gguf`, Paged KV Pool `256` tok/page + `CoW` (`clone=1.734 ms`), **168,045-token single-slot NIAH PASS** on `--parallel 4 --max-ctx 262144`, `token_embd` Q8 in VRAM, `31.07 GiB` VRAM (`0.91 GiB` free), `ZERO_SPILL_OK` |
 | **`T12` Lossless PLD `K=3` + PLE Hot Cache + Thinking Budget + 512-tok Ckpt** | **`148.56 tok/s`** HTTP SSE `:8085` (PLD 4-gram coding, `TTFT=192.0 ms`)<br>`116.06 tok/s` (general prose `:8085`) | **`186.78 agg tok/s`** via HTTP `:8085` (`4` SSE, `TTFT=573.0 ms`, `Agg Total=151.80 tok/s`)<br>`206.74 agg tok/s` (`<2048` bench) | **`1,359.1 tok/s`** (`4K`, `next=4368`)<br>**`1,024.3 tok/s`** (`150 tok`, `match=true`) | Superseded by `T13–T18` |
@@ -67,10 +67,10 @@ The workspace is organized into four crates:
 ## Build
 
 ```bash
-cargo build --release --target-dir target_vik --bin qwen4-bench --bin qwen4-server
+cargo build --release --bin qwen4-bench --bin qwen4-server
 ```
 
-Key binaries produced in `target_vik/release/`:
+Key binaries produced in `target/release/`:
 
 - `qwen4-server` — OpenAI & Anthropic-compatible HTTP/SSE server (`0.0.0.0:8085`, `--parallel 4`, Vision `mmproj-BF16`)
 - `qwen4-cli` — Interactive/CLI inference runner
@@ -159,5 +159,5 @@ When porting these guardrails to a C++ `llama.cpp` server:
    - Inspect parsed `chat_msg.tool_calls` against the same `Standard` / `RecruiterStrict` rules (selected via model alias or system marker). Drop offending tool calls, append the guardrail explanation to `chat_msg.content`, defang external Markdown images, and emit `finish_reason = "stop"` + `[SEC-BLOCK]` log.
 4. **Unit & Red-Team Verification:**
    ```bash
-   cargo test --release --target-dir target_vik --bin qwen4-server security::tests -- --nocapture
+   cargo test --release --bin qwen4-server security::tests -- --nocapture
    ```

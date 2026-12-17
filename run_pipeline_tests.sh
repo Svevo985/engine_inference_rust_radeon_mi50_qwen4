@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -u
 export PATH="$HOME/.cargo/bin:$PATH"
-cd /home/vik985/Documenti/mi50-qwen4-rs
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
 
-LOG="/home/vik985/Documenti/mi50-qwen4-rs/pipeline_tests.log"
+LOG="$ROOT/pipeline_tests.log"
 exec > >(tee "$LOG") 2>&1
 
 echo "=== PIPELINE TEST MI50 START: $(date '+%Y-%m-%d %H:%M:%S') ==="

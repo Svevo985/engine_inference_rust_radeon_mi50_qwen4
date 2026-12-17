@@ -26,7 +26,7 @@
 set -u
 export PATH="$HOME/.cargo/bin:$PATH"
 
-ROOT="/home/vik985/Documenti/mi50-qwen4-rs"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BENCH="$ROOT/bench"
 RESULTS="$BENCH/results"
 PATCHES_DIR="$BENCH/patches"

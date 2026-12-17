@@ -151,7 +151,8 @@ fn upload(mi50: &Mi50File, name: &str, stream: &Stream) -> mi50_hal::Result<Devi
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     mi50_hal::init(0)?;
     let stream = Stream::new()?;
-    let mi50 = Mi50File::open(Path::new("/home/vik985/Documenti/mi50-qwen4-rs/qwen4-obliterated.mi50q"))?;
+    let mi50_path_env = std::env::var("QWEN4_MI50Q").unwrap_or_else(|_| "qwen4.mi50q".to_string());
+    let mi50 = Mi50File::open(Path::new(&mi50_path_env))?;
 
     let module = Module::load_bytes(mi50_hal::MOE_HC_HSACO)?;
     let fn_hc_mix = module.get_function("hc_mix_quant_q8")?;

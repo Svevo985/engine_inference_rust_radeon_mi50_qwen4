@@ -6,9 +6,12 @@ use std::path::Path;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let gguf_path = Path::new("/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M/Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00001-of-00003.gguf");
-    let mi50_path = Path::new("/home/vik985/Documenti/mi50-qwen4-rs/qwen4-obliterated-v4.mi50q");
-    let mtp_path = Path::new("/home/vik985/Documenti/mi50-qwen4-rs/qwen4-mtp-v4.mi50q");
+    let gguf_path_env = std::env::var("QWEN4_GGUF").unwrap_or_else(|_| "models/qwen4.gguf".to_string());
+    let gguf_path = Path::new(&gguf_path_env);
+    let mi50_path_env = std::env::var("QWEN4_MI50Q").unwrap_or_else(|_| "qwen4.mi50q".to_string());
+    let mi50_path = Path::new(&mi50_path_env);
+    let mtp_path_env = std::env::var("QWEN4_MTP").unwrap_or_else(|_| "qwen4-mtp.mi50q".to_string());
+    let mtp_path = Path::new(&mtp_path_env);
 
     let gguf = GgufModel::open(gguf_path)?;
     let tok = BpeTokenizer::from_gguf(&gguf);

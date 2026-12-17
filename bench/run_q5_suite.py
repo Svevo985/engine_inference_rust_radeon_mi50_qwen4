@@ -18,12 +18,13 @@ import sys
 import time
 import urllib.request
 
-ROOT = "/home/vik985/Documenti/mi50-qwen4-rs"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS_DIR = os.path.join(ROOT, "bench", "results")
-BIN_BENCH = os.path.join(ROOT, "target_vik", "release", "qwen4-bench")
-BIN_SERVER = os.path.join(ROOT, "target_vik", "release", "qwen4-server")
-GGUF = "/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-Embedl-Q5/Qwen4-35B-A3B-Embedl-Q5_K_XL.gguf"
-MI50Q = os.path.join(ROOT, "qwen4-embedl-q5.mi50q")
+TARGET_DIR = os.environ.get("CARGO_TARGET_DIR", "target")
+BIN_BENCH = os.path.join(ROOT, TARGET_DIR, "release", "qwen4-bench")
+BIN_SERVER = os.path.join(ROOT, TARGET_DIR, "release", "qwen4-server")
+GGUF = os.environ.get("QWEN4_GGUF", os.path.join(ROOT, "models", "Qwen4-35B-A3B-Embedl-Q5_K_XL.gguf"))
+MI50Q = os.environ.get("QWEN4_MI50Q", os.path.join(ROOT, "qwen4-embedl-q5.mi50q"))
 NOTIFY_TG = os.path.join(ROOT, "bench", "notify_tg.py")
 
 ENV = os.environ.copy()
@@ -142,9 +143,9 @@ def main():
     port = 8090
 
     if not args.skip_build:
-        print(f"[{test_id}] Building release (target_vik)...")
+        print(f"[{test_id}] Building release ({TARGET_DIR})...")
         rc, out = run_cmd([
-            "cargo", "build", "--release", "--target-dir", "target_vik",
+            "cargo", "build", "--release", "--target-dir", TARGET_DIR,
             "--bin", "qwen4-bench", "--bin", "qwen4-server",
         ])
         with open(os.path.join(RESULTS_DIR, f"{test_id}.build.log"), "w") as f:
@@ -366,7 +367,8 @@ def main():
             f"• Multi-Agente np=3 (OpenBot): {http_np3.get('agg_decode_tok_s', 0):.1f} tok/s agg ({sp_np3:.2f}x) | wall={http_np3.get('wall_s', 0):.2f}s | TTFT={http_np3.get('mean_ttft_s', 0):.2f}s\n"
             f"• Accuratezza: {'PASS' if acc_ok else 'FAIL'} (pre150={match_150}, tok={tokens_match_baseline}, np3={np3_exact_match})"
         )
-        subprocess.run(["python3", NOTIFY_TG, msg], check=False)
+        if os.path.isfile(NOTIFY_TG):
+            subprocess.run(["python3", NOTIFY_TG, msg], check=False)
 
 
 if __name__ == "__main__":

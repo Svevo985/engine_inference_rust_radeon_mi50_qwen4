@@ -60,12 +60,12 @@ fn stats(v: &mut Vec<f64>) -> (f64, f64, f64, f64, f64) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let gguf_path = PathBuf::from(arg_after(&args, "--gguf",
-        "/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M/Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00001-of-00003.gguf"));
-    let mi50_path = PathBuf::from(arg_after(&args, "--mi50q",
-        "/home/vik985/Documenti/mi50-qwen4-rs/qwen4-obliterated-v4.mi50q"));
-    let prompt_path = PathBuf::from(arg_after(&args, "--prompt-file",
-        "/home/vik985/Documenti/mi50-qwen4-rs/bench/prompt_coding.txt"));
+    let default_gguf = std::env::var("QWEN4_GGUF").unwrap_or_else(|_| "models/qwen4.gguf".to_string());
+    let gguf_path = PathBuf::from(arg_after(&args, "--gguf", &default_gguf));
+    let default_mi50q = std::env::var("QWEN4_MI50Q").unwrap_or_else(|_| "qwen4.mi50q".to_string());
+    let mi50_path = PathBuf::from(arg_after(&args, "--mi50q", &default_mi50q));
+    let default_prompt = std::env::var("QWEN4_PROMPT").unwrap_or_else(|_| "bench/prompt_coding.txt".to_string());
+    let prompt_path = PathBuf::from(arg_after(&args, "--prompt-file", &default_prompt));
     let max_tokens: usize = arg_after(&args, "--max-tokens", "1000").parse().unwrap_or(1000);
     let ctx_test = has_flag(&args, "--ctx-test");
     let niah_len: usize = arg_after(&args, "--niah", "0").parse().unwrap_or(0);
@@ -77,8 +77,8 @@ fn main() {
         if ctx_test { "204800" } else if niah_len >= 65000 { "204800" } else if niah_len > 0 || prefill_test || multi_slot_test { "65536" } else { "4096" },
     ).parse().unwrap_or(4096);
     let run_name = arg_after(&args, "--run-name", "unnamed");
-    let results_dir = PathBuf::from(arg_after(&args, "--results-dir",
-        "/home/vik985/Documenti/mi50-qwen4-rs/bench/results"));
+    let default_results = std::env::var("QWEN4_RESULTS_DIR").unwrap_or_else(|_| "bench/results".to_string());
+    let results_dir = PathBuf::from(arg_after(&args, "--results-dir", &default_results));
     let patch_name = arg_after(&args, "--patch", "-");
     let do_profile = has_flag(&args, "--profile");
 

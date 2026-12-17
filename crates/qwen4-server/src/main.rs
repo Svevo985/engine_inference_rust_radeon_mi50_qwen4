@@ -26,11 +26,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_GGUF: &str =
-    "/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-Embedl-Q5/Qwen4-35B-A3B-Embedl-Q5_K_XL.gguf";
-const DEFAULT_MI50Q: &str = "/home/vik985/Documenti/mi50-qwen4-rs/qwen4-embedl-q5.mi50q";
-const DEFAULT_MMPROJ: &str =
-    "/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-Embedl-Q5/mmproj-BF16.gguf";
+const DEFAULT_GGUF: &str = "models/Qwen4-35B-A3B-Embedl-Q5_K_XL.gguf";
+const DEFAULT_MI50Q: &str = "qwen4-embedl-q5.mi50q";
+const DEFAULT_MMPROJ: &str = "models/mmproj-BF16.gguf";
 
 // ============================================================================
 // HTTP Request Parsing (Content-Length + Chunked) & O(1) UTF-8 Stream Decoder
@@ -2202,8 +2200,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .clamp(1, 8);
     let port: u16 = get_arg("--port").and_then(|s| s.parse().ok()).unwrap_or(8085);
     let host = get_arg("--host").unwrap_or_else(|| "0.0.0.0".to_string());
-    let gguf_path = PathBuf::from(get_arg("--gguf").unwrap_or_else(|| DEFAULT_GGUF.to_string()));
-    let mi50_path = PathBuf::from(get_arg("--mi50q").unwrap_or_else(|| DEFAULT_MI50Q.to_string()));
+    let gguf_path = PathBuf::from(get_arg("--gguf").or_else(|| std::env::var("QWEN4_GGUF").ok()).unwrap_or_else(|| DEFAULT_GGUF.to_string()));
+    let mi50_path = PathBuf::from(get_arg("--mi50q").or_else(|| std::env::var("QWEN4_MI50Q").ok()).unwrap_or_else(|| DEFAULT_MI50Q.to_string()));
     let ram_cache_mb: usize = get_arg("--ram-cache-mb").and_then(|s| s.parse().ok()).unwrap_or(6144);
     let defaults = Arc::new(ServerDefaults {
         temperature: get_arg("--default-temp").and_then(|s| s.parse().ok()).unwrap_or(0.6),
@@ -2221,7 +2219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if let Some(p) = get_arg("--mmproj") {
         Some(PathBuf::from(p))
     } else {
-        let p = PathBuf::from(DEFAULT_MMPROJ);
+        let p = std::env::var("QWEN4_MMPROJ").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(DEFAULT_MMPROJ));
         if p.exists() { Some(p) } else { None }
     };
 

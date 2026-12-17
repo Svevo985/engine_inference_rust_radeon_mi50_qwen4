@@ -279,22 +279,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let main_path = if let Some(p) = arg_after(&args, "--gguf") {
         PathBuf::from(p)
     } else if any_mtp {
-        PathBuf::from("/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M/mtp-Qwen4-35B-A3B-Q4_0.gguf")
+        PathBuf::from(std::env::var("QWEN4_MTP_GGUF").unwrap_or_else(|_| "models/mtp-Qwen4-35B-A3B-Q4_0.gguf".to_string()))
     } else {
-        PathBuf::from("/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-Embedl-Q5/Qwen4-35B-A3B-Embedl-Q5_K_XL.gguf")
+        PathBuf::from(std::env::var("QWEN4_GGUF").unwrap_or_else(|_| "models/Qwen4-35B-A3B-Embedl-Q5_K_XL.gguf".to_string()))
     };
     let out_path = if let Some(p) = arg_after(&args, "--out") {
         PathBuf::from(p)
     } else if is_mtp_v4 {
-        PathBuf::from("/home/vik985/Documenti/mi50-qwen4-rs/qwen4-mtp-v4.mi50q")
+        PathBuf::from("qwen4-mtp-v4.mi50q")
     } else if is_mtp {
-        PathBuf::from("/home/vik985/Documenti/mi50-qwen4-rs/qwen4-mtp-v3.mi50q")
+        PathBuf::from("qwen4-mtp-v3.mi50q")
     } else if is_q5 {
-        PathBuf::from("/home/vik985/Documenti/mi50-qwen4-rs/qwen4-embedl-q5.mi50q")
+        PathBuf::from("qwen4-embedl-q5.mi50q")
     } else if is_v4 {
-        PathBuf::from("/home/vik985/Documenti/mi50-qwen4-rs/qwen4-obliterated-v4.mi50q")
+        PathBuf::from("qwen4-v4.mi50q")
     } else {
-        PathBuf::from("/home/vik985/Documenti/mi50-qwen4-rs/qwen4-obliterated-v3.mi50q")
+        PathBuf::from("qwen4-v3.mi50q")
     };
 
     let loras = if let Some(lp) = arg_after(&args, "--lora") {

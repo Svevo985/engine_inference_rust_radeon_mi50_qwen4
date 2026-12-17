@@ -3,9 +3,11 @@ use qwen4_format::gguf::GgufModel;
 use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let gguf_path = Path::new("/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M/Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00001-of-00003.gguf");
+    let gguf_path_env = std::env::var("QWEN4_GGUF").unwrap_or_else(|_| "models/qwen4.gguf".to_string());
+    let gguf_path = Path::new(&gguf_path_env);
     let arg_path = std::env::args().nth(1)
-        .unwrap_or_else(|| "/home/vik985/Documenti/mi50-qwen4-rs/qwen4-obliterated-v4.mi50q".to_string());
+        .or_else(|| std::env::var("QWEN4_MI50Q").ok())
+        .unwrap_or_else(|| "qwen4.mi50q".to_string());
     let mi50_path = Path::new(&arg_path);
     let gguf = GgufModel::open(gguf_path)?;
     let mut engine = Qwen4Engine::load(&gguf, mi50_path, 512)?;

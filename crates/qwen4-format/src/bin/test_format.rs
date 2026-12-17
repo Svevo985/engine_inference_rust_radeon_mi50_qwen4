@@ -4,8 +4,10 @@ use std::path::Path;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let main_path = Path::new("/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M/Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00001-of-00003.gguf");
-    let mtp_path = Path::new("/home/vik985/.lmstudio/models/Local/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M/mtp-Qwen4-35B-A3B-Q4_0.gguf");
+    let main_path_env = std::env::var("QWEN4_GGUF").unwrap_or_else(|_| "models/qwen4.gguf".to_string());
+    let main_path = Path::new(&main_path_env);
+    let mtp_path_env = std::env::var("QWEN4_MTP_GGUF").unwrap_or_else(|_| "models/mtp-Qwen4-35B-A3B-Q4_0.gguf".to_string());
+    let mtp_path = Path::new(&mtp_path_env);
 
     let t0 = Instant::now();
     let model = GgufModel::open(main_path)?;
