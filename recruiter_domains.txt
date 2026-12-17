@@ -1,0 +1,23 @@
+# Allowlist domini per profilo RecruiterStrict (uno per riga, supporta sottodomini).
+# Modificabile a caldo senza riavviare qwen4-server (riletto solo quando un dominio non e nei default).
+linkedin.com
+licdn.com
+freelancermap.com
+freelancermap.de
+freelancermap.it
+malt.com
+malt.it
+indeed.com
+indeed.it
+glassdoor.com
+glassdoor.it
+welcometothejungle.com
+wellfound.com
+infojobs.it
+monster.it
+remoteok.com
+weworkremotely.com
+toptal.com
+upwork.com
+turing.com
+github.com

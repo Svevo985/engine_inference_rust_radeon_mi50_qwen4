@@ -110,3 +110,54 @@ Endpoints exposed on `http://0.0.0.0:8085`:
 ~/Scrivania/Ai/test_qwen4_rust.sh niah       # Needle-In-A-Haystack 32K (Sparse Indexer Top-2048)
 ~/Scrivania/Ai/test_qwen4_rust.sh all        # Run full offline GPU benchmark suite
 ```
+---
+
+## Security Guardrails & Prompt Injection Defense (Portable Spec for Rust & `llama.cpp`)
+
+To protect multi-agent web/browser workflows (coding agents + authenticated LinkedIn/job-hunting agents) without degrading decode throughput or invalidating the VRAM prefix KV cache, `qwen4-server` enforces a **zero-dependency, deterministic 4-layer defense** directly in the inference server.
+
+### Performance & KV-Cache Invariants
+
+| Layer | Implementation | Overhead | KV-Cache Impact |
+| :--- | :--- | :---: | :---: |
+| **1. Text Sanitizer** | `security::sanitize_untrusted_text` on `role: "tool"` / `tool_result` (zero-alloc ASCII fast-path) | `~0.01-0.4 ms` | **Zero** (100% deterministic; identical history produces identical tokens) |
+| **2. Injection Telemetry** | `security::scan_injection_heuristics` on latest tool outputs only (log-only `[SEC-WARN]`) | `< 0.1 ms` | **Zero** (never mutates prompt history) |
+| **3. Vision Pixel-Scrubbing + Cap** | `vision::scrub_adversarial_rgb` (`3x3` cross low-pass + 6-bit LSB quant) + `max_pixels = 1280x1024`, after `VisionEmbedCache` lookup | `~2-5 ms` on cache miss, `0 ms` on cache hit | **Net gain:** cuts ViT encode time ~2.5x and prevents VRAM OOM |
+| **4. Tool-Call Firewall & DLP** | `security::check_tool_call` + `defang_markdown_images` in `finalize_active_slot` (runs once post-decode) | `< 0.02 ms` | **Zero** (outside decode loop) |
+
+### Functional Specification (Exact Rules)
+
+1. **Unicode Smuggling & Control-Token Neutralization (`crates/qwen4-server/src/security.rs`, `prompt.rs`):**
+   - Strips invisible/smuggling codepoints on untrusted tool outputs: Unicode Tags (`U+E0000..=U+E007F`), Variation Selectors (`U+FE00..=U+FE0F`, `U+E0100..=U+E01EF`), Zero-Width & BiDi overrides (`U+200B..=U+200F`, `U+202A..=U+202E`, `U+2060..=U+206F`, `U+FEFF`, `U+00AD`, `U+034F`, `U+061C`, `U+115F..=U+1160`, `U+17B4..=U+17B5`, `U+180E`, `U+3164`, `U+FFA0`), and C0/DEL control bytes (preserving `\n`, `\r`, `\t`).
+   - Neutralizes literal model control tags inside tool outputs (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, `<|vision_start|>`, `<|vision_end|>`, `<|image_pad|>`, `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`, `<think>`, `</think>`) so external web pages cannot spoof system/user roles or inject fake tool calls.
+2. **Visual Prompt Injection Defense (`crates/qwen4-core/src/vision.rs`):**
+   - Preserves full screenshot visibility for agents while defeating high-frequency ViT adversarial perturbations via an integer `3x3` cross filter `(12*c + l + r + u + d + 8) >> 4` followed by 6-bit quantization `((v + 2).min(255) as u8) & 0xFC`.
+   - Caps `max_pixels` at `1280 * 1024` (~1,280 merged tokens) to degrade micro-font visual injections and maintain VRAM headroom.
+3. **Dual-Profile Tool-Call Firewall & DLP (`Standard` vs `RecruiterStrict`):**
+   - **Zero-VRAM Profile Routing:** Select `qwen4-35b-a3b-recruiter` (or include `SECURITY_PROFILE: RECRUITER_STRICT` in the system prompt) to enforce `RecruiterStrict` on the same `:8085` weights.
+   - **Universal Rules (`Standard` + `RecruiterStrict`):**
+     - Blocks secret/key exfiltration (`BEGIN PRIVATE KEY`, `sk-proj-`, `sk-ant-`, `ghp_`, `github_pat_`, `AKIA`, `xoxb-`) in browser/web tool arguments.
+     - Blocks access to sensitive local credential stores (`.ssh/id_*`, `.aws/credentials`, `openbot.db`, Chrome `Login Data`/`User Data`, `/etc/shadow`).
+     - Blocks known exfiltration/SSRF sinks (`169.254.169.254`, `webhook.site`, `ngrok.*`, `interact.sh`, `oast.*`, `pipedream.net`, `requestbin.*`, `discord.com/api/webhooks`, `api.telegram.org/bot`), dangerous browser schemes (`file://`, `javascript:`, `chrome://`), and suspicious base64 query-string exfiltration.
+     - Defangs external Markdown images `![alt](https://...)` in assistant responses (except `localhost`/`127.0.0.1`).
+   - **`RecruiterStrict` Isolation:**
+     - Hard-blocks shell/code execution (`bash`, `shell`, `exec`, `evaluate`, `run_code`).
+     - Hard-blocks file traversal (`..`) and any absolute path outside the dedicated agent sandbox directory.
+     - Enforces domain allowlist on navigation/fetch (`QWEN4_RECRUITER_DOMAINS_FILE`, default `recruiter_domains.txt`, plus `QWEN4_RECRUITER_DOMAINS`, live-reloaded on miss without restarting the server; sandbox directory ID via `QWEN4_RECRUITER_SANDBOX`) and blocks private/LAN/Tailscale hosts.
+   - **`Standard` Tainted-Turn Shell Guard:** When the prompt carries web tool outputs or images (`tainted=true`), blocks `curl`/`wget`/`iwr` exfiltration of `.ssh`/`.env`/`openbot.db`/`opencode.json`/env dumps and reverse-shell / encoded-PowerShell payloads, without blocking normal dev commands (`cargo`, `git`, `nsh`, `localhost`).
+   - **Safe Block Semantics:** Blocked tool calls are removed from `tool_calls`, logged with `[SEC-BLOCK]` in `/tmp/qwen4_8085_live.log`, and replaced with a clean assistant notice + `finish_reason: "stop"` (never causing silent 0-byte turns).
+
+### Porting Checklist for `llama.cpp` Forks (`milpster-llama.cpp-mi50` / `llama.cpp-qwen4-mi50`)
+
+When porting these guardrails to a C++ `llama.cpp` server:
+
+1. **Input Sanitizer (`common/chat.cpp` or `tools/server/server.cpp` before `common_chat_templates_apply`):**
+   - Apply the exact UTF-8 smuggling codepoint stripper and control-tag neutralizer to every message with `role == "tool"` (OpenAI) or `tool_result` (Anthropic). Keep it 100% pure/deterministic so `llama_kv_cache` / slot prefix reuse stays intact.
+2. **Vision Scrubber (`tools/mtmd/mtmd.cpp` / `clip.cpp` right after RGB resize, before normalization):**
+   - Apply the integer `3x3` cross filter + `& 0xFC` quantization on the resized RGB buffer and enforce a `1280x1024` pixel cap before ViT patchification.
+3. **Output Tool-Call Firewall (`tools/server/server.cpp` right after `common_chat_parse`):**
+   - Inspect parsed `chat_msg.tool_calls` against the same `Standard` / `RecruiterStrict` rules (selected via model alias or system marker). Drop offending tool calls, append the guardrail explanation to `chat_msg.content`, defang external Markdown images, and emit `finish_reason = "stop"` + `[SEC-BLOCK]` log.
+4. **Unit & Red-Team Verification:**
+   ```bash
+   cargo test --release --target-dir target_vik --bin qwen4-server security::tests -- --nocapture
+   ```

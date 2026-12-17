@@ -136,6 +136,37 @@ fn bicubic_kernel(x: f64) -> f64 {
     }
 }
 
+
+/// Anti-Visual-Prompt-Injection pixel scrubber (pure Rust, ~2-5ms CPU on cache miss, 0ms on cache hit).
+/// Applies a gentle 3x3 cross low-pass filter (75% center, 6.25% cardinal neighbors) + 6-bit LSB quantization
+/// to destroy high-frequency adversarial ViT perturbations while keeping UI/text crisp.
+fn scrub_adversarial_rgb(rgb: &mut [u8], w: usize, h: usize) {
+    if w < 3 || h < 3 || rgb.len() < w * h * 3 {
+        return;
+    }
+    let src = rgb.to_vec();
+    let stride = w * 3;
+    for y in 1..(h - 1) {
+        let row = y * stride;
+        let up = (y - 1) * stride;
+        let dn = (y + 1) * stride;
+        for x in 1..(w - 1) {
+            let i = row + x * 3;
+            for c in 0..3 {
+                let p = i + c;
+                let v = (12u32 * src[p] as u32
+                    + src[p - 3] as u32
+                    + src[p + 3] as u32
+                    + src[up + x * 3 + c] as u32
+                    + src[dn + x * 3 + c] as u32
+                    + 8) >> 4;
+                let q = ((v + 2).min(255) as u8) & 0xFC;
+                rgb[p] = q;
+            }
+        }
+    }
+}
+
 fn resize_bicubic_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
     if sw == dw && sh == dh {
         return src.to_vec();
@@ -324,7 +355,7 @@ impl VisionEncoder {
             image_mean,
             image_std,
             min_pixels: 8 * 1024,
-            max_pixels: 2560 * 1024, // <= ~2500 merged tokens (fits comfortably inside 32GB MI50 peak scratch)
+            max_pixels: 1280 * 1024, // <= ~1280 merged tokens: ~2.5x faster ViT + degrades micro-text visual injection // <= ~2500 merged tokens (fits comfortably inside 32GB MI50 peak scratch)
             proj_dim,
             patch_embd_w_f16,
             patch_embd_b_f32,
@@ -423,7 +454,8 @@ impl VisionEncoder {
 
     pub fn encode_rgb(&self, rgb: &[u8], orig_w: u32, orig_h: u32) -> Result<(Vec<f32>, usize, usize), Box<dyn std::error::Error>> {
         let (dw, dh) = self.calc_target_size(orig_w, orig_h);
-        let resized = resize_bicubic_rgb(rgb, orig_w as usize, orig_h as usize, dw, dh);
+        let mut resized = resize_bicubic_rgb(rgb, orig_w as usize, orig_h as usize, dw, dh);
+        scrub_adversarial_rgb(&mut resized, dw, dh);
 
         let ps = self.patch_size;
         let nm = self.n_merge;

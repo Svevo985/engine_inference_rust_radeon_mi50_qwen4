@@ -34,3 +34,7 @@ bench/__pycache__/
 bench/_backup_pre_q5_goal/
 bench/_staged_t06/
 *.bak
+
+# Timestamped backup files
+*.bak.*
+*.bak_*

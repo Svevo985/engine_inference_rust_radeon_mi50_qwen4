@@ -2,6 +2,7 @@ mod cache;
 mod json;
 mod parser;
 mod prompt;
+mod security;
 mod sampler;
 
 use cache::{HitKind, PrefixCacheManager};
@@ -220,6 +221,8 @@ struct ServerDefaults {
 struct GenerationJob {
     api: ApiKind,
     model_name: String,
+    sec_profile: security::SecurityProfile,
+    sec_tainted: bool,
     msg_id: String,
     is_stream: bool,
     max_tokens: usize,
@@ -265,6 +268,24 @@ fn format_openai_chunk(content: &str, finish_reason: Option<&str>, model: &str) 
             json_escape(reason)
         ),
     }
+}
+
+fn format_openai_done_with_usage(
+    reason: &str,
+    model: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> String {
+    let total = prompt_tokens + completion_tokens;
+    format!(
+        "data: {{\"id\":\"chatcmpl-mi50\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}]}}\n\ndata: {{\"id\":\"chatcmpl-mi50\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+        json_escape(model),
+        json_escape(reason),
+        json_escape(model),
+        prompt_tokens,
+        completion_tokens,
+        total
+    )
 }
 
 fn snap_end_out_of_image(segs: &[OwnedSegment], pos: usize) -> usize {
@@ -482,6 +503,10 @@ fn send_job_error(
     err_type: &str,
     msg: &str,
 ) {
+    eprintln!(
+        "[qwen4-server] ERR send_job_error ({}, {}): {}",
+        http_status, err_type, msg
+    );
     if let Some(w) = sse {
         if api == ApiKind::AnthropicMessages {
             let _ = w.write_str(&format!(
@@ -490,10 +515,12 @@ fn send_job_error(
                 json_escape(msg)
             ));
         } else {
-            let _ = w.write_str(&format_openai_chunk(
-                &format!("\n[error: {}]", msg),
-                Some("stop"),
-                model_name,
+            let _ = model_name;
+            let _ = w.write_str(&format!(
+                "data: {{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":\"{}\"}}}}\n\ndata: [DONE]\n\n",
+                json_escape(msg),
+                json_escape(err_type),
+                json_escape(err_type)
             ));
         }
     } else if let Some(tx) = nonstream_reply {
@@ -507,6 +534,8 @@ fn send_job_error(
 struct ReadyJob {
     api: ApiKind,
     model_name: String,
+    sec_profile: security::SecurityProfile,
+    sec_tainted: bool,
     msg_id: String,
     is_stream: bool,
     max_gen: usize,
@@ -562,6 +591,8 @@ struct ActiveSlot {
     raw_text: String,
     open_think_pending: bool,
     stream_openai_tool_buffered: bool,
+    sec_profile: security::SecurityProfile,
+    sec_tainted: bool,
     finish_reason_str: &'static str,
     ended_by_eos: bool,
     decode_err: bool,
@@ -578,6 +609,10 @@ fn materialize_waiting_job(
     slot_max_ctx: usize,
 ) -> Option<ReadyJob> {
     if job.cancel.load(Ordering::Relaxed) {
+        eprintln!(
+            "[qwen4-server] WARN materialize_waiting_job cancelled before GPU (prompt_est={})",
+            job.plan.approx_token_len()
+        );
         let _ = job.done_tx.send(());
         return None;
     }
@@ -641,6 +676,8 @@ fn materialize_waiting_job(
     Some(ReadyJob {
         api: job.api,
         model_name: job.model_name,
+        sec_profile: job.sec_profile,
+        sec_tainted: job.sec_tainted || has_images,
         msg_id: job.msg_id,
         is_stream: job.is_stream,
         max_gen,
@@ -876,7 +913,31 @@ fn finalize_active_slot(
                         json_escape(&r_str)
                     ));
                 }
-                let c_str = texts.join("\n");
+                let mut allowed_tcs = Vec::with_capacity(tcs.len());
+                for tc in tcs {
+                    let args_s = tc.input.to_json_string();
+                    match security::check_tool_call(s.sec_profile, &tc.name, &args_s, s.sec_tainted) {
+                        Ok(()) => allowed_tcs.push(tc),
+                        Err(reason) => {
+                            eprintln!(
+                                "[qwen4-server] [SEC-BLOCK] profile={:?} tainted={} tool={} reason={}",
+                                s.sec_profile, s.sec_tainted, tc.name, reason
+                            );
+                            texts.push(format!(
+                                "[SECURITY GUARDRAIL BLOCKED TOOL '{}': {}. Operazione bloccata dal firewall locale; richiedere conferma esplicita all'utente.]",
+                                tc.name, reason
+                            ));
+                        }
+                    }
+                }
+                let tcs = allowed_tcs;
+                let joined_text = texts.join("\n");
+                let c_raw = if joined_text.trim().is_empty() && tcs.is_empty() && !r_str.is_empty() {
+                    r_str.clone()
+                } else {
+                    joined_text
+                };
+                let c_str = security::defang_markdown_images(&c_raw).into_owned();
                 if !c_str.is_empty() {
                     let _ = w.write_str(&format_openai_chunk(&c_str, None, &s.model_name));
                 }
@@ -899,12 +960,12 @@ fn finalize_active_slot(
                         json_escape(&s.model_name),
                         items.join(",")
                     ));
-                    let _ = w.write_str(&format_openai_chunk("", Some("tool_calls"), &s.model_name));
+                    let _ = w.write_str(&format_openai_done_with_usage("tool_calls", &s.model_name, s.prompt_len, s.gen_count));
                 } else {
-                    let _ = w.write_str(&format_openai_chunk("", Some(s.finish_reason_str), &s.model_name));
+                    let _ = w.write_str(&format_openai_done_with_usage(s.finish_reason_str, &s.model_name, s.prompt_len, s.gen_count));
                 }
             } else {
-                let _ = w.write_str(&format_openai_chunk("", Some(s.finish_reason_str), &s.model_name));
+                let _ = w.write_str(&format_openai_done_with_usage(s.finish_reason_str, &s.model_name, s.prompt_len, s.gen_count));
             }
         }
     } else if let Some(tx) = s.nonstream_reply {
@@ -939,8 +1000,26 @@ fn finalize_active_slot(
                     OutputBlock::ToolUse(tc) => tcs.push(tc),
                 }
             }
+            let mut allowed_tcs = Vec::with_capacity(tcs.len());
+            for tc in tcs {
+                let args_s = tc.input.to_json_string();
+                match security::check_tool_call(s.sec_profile, &tc.name, &args_s, s.sec_tainted) {
+                    Ok(()) => allowed_tcs.push(tc),
+                    Err(reason) => {
+                        eprintln!(
+                            "[qwen4-server] [SEC-BLOCK] profile={:?} tainted={} tool={} reason={}",
+                            s.sec_profile, s.sec_tainted, tc.name, reason
+                        );
+                        texts.push(format!(
+                            "[SECURITY GUARDRAIL BLOCKED TOOL '{}': {}. Operazione bloccata dal firewall locale; richiedere conferma esplicita all'utente.]",
+                            tc.name, reason
+                        ));
+                    }
+                }
+            }
+            let tcs = allowed_tcs;
             let r_str = reasoning.join("\n");
-            let c_str = texts.join("\n");
+            let c_str = security::defang_markdown_images(&texts.join("\n")).into_owned();
             let fr = if !tcs.is_empty() { "tool_calls" } else { s.finish_reason_str };
             let tc_json = if tcs.is_empty() {
                 String::new()
@@ -1079,7 +1158,7 @@ fn finish_prefill_to_active(
 
     let next_tok = outcome.token;
     let has_tools_enabled = !r.tool_registry.tools.is_empty();
-    let stream_openai_tool_buffered = r.is_stream && r.api == ApiKind::OpenAiChat && has_tools_enabled;
+    let stream_openai_tool_buffered = r.is_stream && r.api == ApiKind::OpenAiChat && (has_tools_enabled || r.enable_thinking);
     let mut slot_obj = ActiveSlot {
         slot_id,
         api: r.api,
@@ -1110,6 +1189,8 @@ fn finish_prefill_to_active(
         raw_text: String::new(),
         open_think_pending: r.openai_prepend_think,
         stream_openai_tool_buffered,
+        sec_profile: r.sec_profile,
+        sec_tainted: r.sec_tainted,
         finish_reason_str: "stop",
         ended_by_eos: false,
         decode_err: false,
@@ -1836,7 +1917,7 @@ fn handle_client(
     }
 
     if first_line.starts_with("GET /v1/models") {
-        let resp_body = r#"{"object":"list","data":[{"id":"qwen4-35b-a3b-mi50","object":"model"},{"id":"Qwen4-35B-A3B-Embedl-Q5","object":"model"},{"id":"Qwen4-35B-A3B","object":"model"},{"id":"default","object":"model"}]}"#;
+        let resp_body = r#"{"object":"list","data":[{"id":"qwen4-35b-a3b-mi50","object":"model"},{"id":"Qwen4-35B-A3B-Embedl-Q5","object":"model"},{"id":"Qwen4-35B-A3B","object":"model"},{"id":"qwen4-35b-a3b-recruiter","object":"model"},{"id":"default","object":"model"}]}"#;
         write_json_response(&mut conn, "200 OK", resp_body);
         return;
     }
@@ -1923,27 +2004,52 @@ fn handle_client(
         .get("frequency_penalty")
         .and_then(|v| v.as_f32())
         .unwrap_or(0.0);
+    let req_effort = req_json
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            req_json
+                .get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(|v| v.as_str())
+        });
     let explicit_think_budget = req_json
         .get("thinking")
         .and_then(|t| t.get("budget_tokens"))
         .and_then(|v| v.as_usize())
         .or_else(|| {
-            req_json
-                .get("reasoning_effort")
-                .and_then(|v| v.as_str())
-                .and_then(|eff| match eff {
-                    "low" => Some(160),
-                    "medium" => Some(450),
-                    "high" => Some(1100),
-                    _ => None,
-                })
+            req_effort.and_then(|eff| match eff {
+                "low" => Some(1000),
+                "medium" => Some(3000),
+                "high" | "xhigh" => None,
+                _ => None,
+            })
         })
         .or(defaults.thinking_budget);
-    let thinking_budget = if plan.enable_thinking {
-        explicit_think_budget.map(|b| b.min((max_tokens * 3 / 4).max(1024)))
-    } else {
+    let is_high_effort = matches!(req_effort, Some("high") | Some("xhigh"));
+    let thinking_budget = if !plan.enable_thinking || is_high_effort {
         None
+    } else {
+        explicit_think_budget.map(|b| b.min((max_tokens * 3 / 4).max(1024)))
     };
+    let sec_profile = security::detect_profile(&model_name, &req_json);
+    let sec_tainted = security::detect_untrusted_context(&req_json);
+    let req_tools_n = req_json.get("tools").and_then(|v| v.as_arr()).map(|a| a.len()).unwrap_or(0);
+    println!(
+        "[qwen4-server] REQ api={:?} stream={} tools={} max_tok={} prompt_est={} enable_think={} req_effort={:?} has_reasoning={} has_thinking={} sec={:?}/taint={} -> thinking_budget={:?}",
+        api,
+        is_stream,
+        req_tools_n,
+        max_tokens,
+        plan.approx_token_len(),
+        plan.enable_thinking,
+        req_effort,
+        req_json.get("reasoning").is_some(),
+        req_json.get("thinking").is_some(),
+        sec_profile,
+        sec_tainted,
+        thinking_budget
+    );
 
     let sampling = SamplingConfig {
         temperature,
@@ -2009,6 +2115,7 @@ fn handle_client(
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if last_write.elapsed() >= Duration::from_secs(4) {
                             if conn.write_all(ping_payload.as_bytes()).is_err() || conn.flush().is_err() {
+                                eprintln!("[qwen4-server] WARN SSE client disconnected during ping");
                                 cancel_w.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -2023,6 +2130,8 @@ fn handle_client(
         let job = GenerationJob {
             api,
             model_name,
+            sec_profile,
+            sec_tainted,
             msg_id,
             is_stream: true,
             max_tokens,
@@ -2049,6 +2158,8 @@ fn handle_client(
         let job = GenerationJob {
             api,
             model_name,
+            sec_profile,
+            sec_tainted,
             msg_id,
             is_stream: false,
             max_tokens,

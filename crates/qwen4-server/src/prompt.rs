@@ -747,7 +747,11 @@ pub fn build_prompt_plan(
                                         }
                                         if let Some(c) = blk.get("content") {
                                             if let Some(s) = c.as_str() {
-                                                cur_toks.extend_from_slice(&tok.encode_plain(s));
+                                                let (clean, stats) = crate::security::sanitize_untrusted_text(s);
+                                                if stats.stripped_invisible > 0 || stats.neutralized_tags > 0 {
+                                                    eprintln!("[qwen4-server] [SEC-WARN] sanitized Anthropic tool_result (invis={}, tags={})", stats.stripped_invisible, stats.neutralized_tags);
+                                                }
+                                                cur_toks.extend_from_slice(&tok.encode_plain(&clean));
                                             } else if let Some(sub_arr) = c.as_arr() {
                                                 for (si, sub) in sub_arr.iter().enumerate() {
                                                     if si > 0 {
@@ -766,7 +770,11 @@ pub fn build_prompt_plan(
                                                         }
                                                     } else {
                                                         let st = extract_plain_text(sub);
-                                                        cur_toks.extend_from_slice(&tok.encode_plain(&st));
+                                                        let (clean, stats) = crate::security::sanitize_untrusted_text(&st);
+                                                        if stats.stripped_invisible > 0 || stats.neutralized_tags > 0 {
+                                                            eprintln!("[qwen4-server] [SEC-WARN] sanitized Anthropic tool_result part (invis={}, tags={})", stats.stripped_invisible, stats.neutralized_tags);
+                                                        }
+                                                        cur_toks.extend_from_slice(&tok.encode_plain(&clean));
                                                     }
                                                 }
                                             }
@@ -902,18 +910,49 @@ pub fn build_prompt_plan(
                 } else {
                     if let Some(content) = msg.get("content") {
                         if let Some(s) = content.as_str() {
-                            cur_toks.extend_from_slice(&tok.encode_plain(s));
+                            if role == "tool" {
+                                let (clean, stats) = crate::security::sanitize_untrusted_text(s);
+                                if idx + 3 >= n_msgs && (stats.stripped_invisible > 0 || stats.neutralized_tags > 0) {
+                                    eprintln!("[qwen4-server] [SEC-WARN] sanitized OpenAI tool output (invis={}, tags={})", stats.stripped_invisible, stats.neutralized_tags);
+                                }
+                                if idx + 3 >= n_msgs {
+                                    if let Some(pat) = crate::security::scan_injection_heuristics(&clean) {
+                                        eprintln!("[qwen4-server] [SEC-WARN] prompt injection pattern in OpenAI tool output: {:?}", pat);
+                                    }
+                                }
+                                cur_toks.extend_from_slice(&tok.encode_plain(&clean));
+                            } else {
+                                cur_toks.extend_from_slice(&tok.encode_plain(s));
+                            }
                         } else if let Some(parts) = content.as_arr() {
                             for part in parts {
                                 if let Some(s) = part.as_str() {
-                                    cur_toks.extend_from_slice(&tok.encode_plain(s));
+                                    if role == "tool" {
+                                        let (clean, _) = crate::security::sanitize_untrusted_text(s);
+                                        cur_toks.extend_from_slice(&tok.encode_plain(&clean));
+                                    } else {
+                                        cur_toks.extend_from_slice(&tok.encode_plain(s));
+                                    }
                                     continue;
                                 }
                                 let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("text");
                                 match ptype {
                                     "text" => {
                                         if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                                            cur_toks.extend_from_slice(&tok.encode_plain(t));
+                                            if role == "tool" {
+                                                let (clean, stats) = crate::security::sanitize_untrusted_text(t);
+                                                if idx + 3 >= n_msgs && (stats.stripped_invisible > 0 || stats.neutralized_tags > 0) {
+                                                    eprintln!("[qwen4-server] [SEC-WARN] sanitized OpenAI tool part (invis={}, tags={})", stats.stripped_invisible, stats.neutralized_tags);
+                                                }
+                                                if idx + 3 >= n_msgs {
+                                                    if let Some(pat) = crate::security::scan_injection_heuristics(&clean) {
+                                                        eprintln!("[qwen4-server] [SEC-WARN] prompt injection pattern in OpenAI tool part: {:?}", pat);
+                                                    }
+                                                }
+                                                cur_toks.extend_from_slice(&tok.encode_plain(&clean));
+                                            } else {
+                                                cur_toks.extend_from_slice(&tok.encode_plain(t));
+                                            }
                                         }
                                     }
                                     "image_url" | "image" => {
