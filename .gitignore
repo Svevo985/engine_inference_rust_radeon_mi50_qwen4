@@ -38,3 +38,10 @@ bench/_staged_t06/
 # Timestamped backup files
 *.bak.*
 *.bak_*
+
+# Personal / local-only files and internal notes
+recruiter_domains.txt
+PIANO_PATCH_*.md
+bench/notify_tg.py
+bench/auto_patch_runner.py
+bench/patches/
