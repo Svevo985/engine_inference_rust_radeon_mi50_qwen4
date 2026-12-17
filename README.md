@@ -1,4 +1,4 @@
-# Qwen4 / Qwen3.5 Rust Inference Engine for AMD Radeon Instinct MI50
+# Qwen4 Rust Inference Engine for AMD Radeon Instinct MI50
 
 High-performance, zero-framework inference engine written in **Rust** with custom **ROCm / HIP** kernels (`gfx906`), designed specifically for **AMD Radeon Instinct MI50 (32 GB HBM2)** GPUs (60 CU, measured HBM2 bandwidth **832.49 GB/s**, hardware `v_dot4_i32_i8`).
 
