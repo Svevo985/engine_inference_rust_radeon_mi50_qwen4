@@ -764,7 +764,7 @@ impl<'a> Qwen4Engine<'a> {
         let d_uniq_cnts = DeviceBuffer::alloc(64 * 4)?;
         let d_uniq_items = DeviceBuffer::alloc(64 * 8 * 4)?;
         let d_uniq_num = DeviceBuffer::alloc(4)?;
-        let p_cap = n_slots.max(1);
+        let p_cap = (n_slots.max(1)).max(4);
         let h_mb_emb_pinned = PinnedBuffer::alloc(p_cap * 2048 * 4)?;
         let h_mb_ple_pinned = PinnedBuffer::alloc(p_cap * 2048 * 4)?;
         let h_mb_slot_ids_pinned = PinnedBuffer::alloc(8 * 4)?;
